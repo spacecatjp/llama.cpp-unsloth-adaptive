@@ -14,6 +14,7 @@
 #include "server-host-ram.h"
 #include "server-park-pool.h"
 #include "server-step-plan.h"
+#include "server-mtp-depth.h"
 #include "server-stream.h"
 
 #include "build-info.h"
@@ -577,6 +578,7 @@ struct server_slot {
 
     size_t last_nl_pos = 0;
 
+    server_mtp_depth mtp_depth;
     common_chat_input generated;
     std::string  debug_generated_text;
     llama_tokens generated_tokens;
@@ -1149,6 +1151,7 @@ struct server_slot {
         spec_is_replay = false;
 
         last_nl_pos    = 0;
+        mtp_depth      = {};
         generated      = {};
         has_new_line   = false;
         truncated      = false;
@@ -2190,6 +2193,7 @@ private:
     int64_t n_lm_tail_room  = 0;     // tail merges refused for room in the batch (logged, LLAMA_SERVER_LM_TAIL_MERGE)
     bool lm_tail_merge      = false;
     bool lm_tail_merge_any  = false; // "2": also without layer-major prompts (CPU tests of the exactness, no speed gain)
+    bool adaptive_depth = false;
     bool lm_tail_merge_spec = false; // the speculative types read the prompt batch as the target does
     int64_t n_lm_tail_merge = 0;
 
@@ -2334,6 +2338,13 @@ private:
                                         params_base.speculative.types.end(),
                                         COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params_base.speculative.types.end();
         const bool has_spec = has_draft || spec_mtp;
+        const char * depth_env = std::getenv("LLAMA_MTP_ADAPTIVE_DEPTH");
+        adaptive_depth = spec_mtp && std::all_of(params_base.speculative.types.begin(), params_base.speculative.types.end(),
+                         [](common_speculative_type t) { return t == COMMON_SPECULATIVE_TYPE_NONE || t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP; }) &&
+                         depth_env && std::strcmp(depth_env, "1") == 0;
+        if (adaptive_depth) {
+            SRV_INF("%s", "adaptive MTP depth enabled: prose 1, code follows server limit\n");
+        }
 
         if (callback_state) {
             std::vector<std::string> stages = {"text_model"};
@@ -8513,6 +8524,18 @@ private:
                         }
 
                         const bool spec_reject = slot.use_spec_rejection();
+                        int32_t slot_limit = n_max_model;
+                        if (adaptive_depth && !use_tree && !slot.spec_is_replay) {
+                            auto & state = slot.mtp_depth;
+                            const bool was_code = state.code;
+                            state.update(slot.generated.text);
+                            slot_limit = state.limit(n_max_model);
+                            if (!state.reported || was_code != state.code) {
+                                SLT_INF(slot, "adaptive_mtp mode=%s cap=%d bytes=%zu\n",
+                                        state.code ? "code" : "prose", slot_limit, state.seen);
+                                state.reported = true;
+                            }
+                        }
 
                         common_speculative_get_draft_params(spec.get(), slot.id) = {
                             /* .drafting = */ true,
@@ -8524,7 +8547,7 @@ private:
                             /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
                             /* .temp     = */ slot.task->params.sampling.temp,
                             /* .seed     = */ slot.task->params.sampling.seed,
-                            /* .n_max_model = */ n_max_model,
+                            /* .n_max_model = */ slot_limit,
                             /* .result_tree = */ use_tree ? &slot.spec_tree : nullptr,
                             /* .entropy  = */ slot.spec_entropy_mean(),
                         };

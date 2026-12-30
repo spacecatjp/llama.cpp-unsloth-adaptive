@@ -1,3 +1,61 @@
+# llama.cpp · Adaptive MTP for prose and code
+
+This experimental fork of [Unsloth llama.cpp](https://github.com/unslothai/llama.cpp/releases/tag/b13729-mix-2232914) changes how far the model drafts ahead **within a single response**. On an RTX 5090, Japanese prose reached **320.2 tok/s** and all five code tasks stayed above **500 tok/s**. [日本語の説明](#日本語での使い方) · [Benchmark details](docs/adaptive-mtp/README.md)
+
+## Enable adaptive drafting
+
+Build `llama-server` from this branch. For a CUDA build with the CUDA Toolkit installed, run these commands from the repository root in Bash.
+
+~~~bash
+cmake -S . -B build -DGGML_CUDA=ON -DCMAKE_BUILD_TYPE=Release
+cmake --build build --config Release --target llama-server --parallel
+~~~
+
+Set `MODEL` to the first GGUF shard of an MTP-capable model. For multi-configuration generators, set `SERVER` to the executable under `build/bin/Release`.
+
+~~~bash
+MODEL="/path/to/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
+SERVER="./build/bin/llama-server"
+LLAMA_MTP_ADAPTIVE_DEPTH=1 "$SERVER" -m "$MODEL" \
+  --host 127.0.0.1 --port 8080 --parallel 1 \
+  --spec-type draft-mtp --spec-draft-n-max 3 \
+  --spec-draft-sampling probabilistic --spec-draft-n-ubatch 512
+~~~
+
+The feature is **off by default**. Set `LLAMA_MTP_ADAPTIVE_DEPTH=0` or leave it unset to use the usual server behavior. The example above enables the feature. The [benchmark configuration](docs/adaptive-mtp/README.md) includes the other settings used for the measurements.
+
+- **Prose** starts with a one-token draft limit, regardless of the prompt language.
+- **Code** uses the configured ceiling (three above). The server inspects committed output per slot. A Markdown code fence switches to code mode. Closing the fence returns to prose. In the log, `cap=-1` means the classifier imposes no additional limit.
+- **Limitations** — This heuristic recognizes common unfenced source prefixes such as `#include` and `import`. It can miss code or interpret fenced prose as code. A raw code match can persist for the rest of the response. The feature targets ordinary MTP generation with no other speculative method active. Tree drafting and replay bypass it.
+
+## Generation speed on Qwen4-35B-A3B
+
+All three settings used the **same custom build**. Values are median output tokens per second over three runs per task, excluding prompt processing. The last column compares adaptive mode with fixed depth 3.
+
+| Task / 課題 | Fixed 3 | Fixed 1 | Adaptive / 自動 | vs. fixed 3 |
+|---|---:|---:|---:|---:|
+| Japanese / 日本語 | 278.4 | 319.8 | **320.2** | +15.0% |
+| English / 英語 | 357.1 | 357.4 | **360.0** | +0.8% |
+| Chinese / 中国語 | 304.3 | 323.8 | **318.6** | +4.7% |
+| Korean / 韓国語 | 284.2 | 322.6 | **318.8** | +12.2% |
+| Python | 533.7 | 397.3 | **524.8** | -1.7% |
+| JavaScript | 563.5 | 398.3 | **561.8** | -0.3% |
+| C++ | 524.6 | 396.9 | **520.5** | -0.8% |
+| Rust | 546.4 | 401.6 | **537.5** | -1.6% |
+| SQL | 519.3 | 390.9 | **518.0** | -0.3% |
+
+Windows, RTX 5090 32 GB, Ryzen 7 9800X3D, Qwen4-35B-A3B Dynamic 3.5 UD-Q4_K_XL, thinking off, temperature 0, 1,024 output tokens. Each task used one prompt. Small differences may reflect run-to-run variation. All 27 adaptive responses matched their corresponding fixed-depth outputs (1 for prose, 3 for code). This test measured speed only. [English chart](docs/adaptive-mtp/results-en.svg) · [日本語グラフ](docs/adaptive-mtp/results-ja.svg)
+
+## 日本語での使い方
+
+このブランチからビルドした `llama-server` で、上記の起動例のように `LLAMA_MTP_ADAPTIVE_DEPTH=1` と `--spec-type draft-mtp --spec-draft-n-max 3` を指定します。未指定または `0` で自動切り替えを無効にできます。
+
+入力の言語にかかわらず、生成した文章を見て先読みの長さを決めます。日本語でPythonの実装を頼んだ場合も、説明では最大1、コードブロックでは最大3、続く説明では最大1に戻ります。記号や行頭のキーワードを使った簡易判定のため、コードの囲みがない場合や、文章をコードブロックで囲んだ場合には誤判定することがあります。
+
+今回の日本語の解説では、最大3固定の278.4 tok/sから自動設定の320.2 tok/sへ15.0%向上しました。コード5課題は最大3固定に比べて0.3〜1.7%低下しました。各課題は質問文1種類で、正答率やコードの動作は評価していません。
+
+---
+
 # llama.cpp
 
 ![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
