@@ -1,0 +1,15 @@
+{
+  "model": "adaptive-mtp",
+  "messages": [
+    {
+      "role": "user",
+      "content": "二分探索を日本語で1文で説明し、Pythonの実装をMarkdownのコードブロックで示し、最後に日本語で計算量を説明してください。"
+    }
+  ],
+  "temperature": 0,
+  "max_tokens": 512,
+  "chat_template_kwargs": {
+    "enable_thinking": false,
+    "reasoning_effort": "off"
+  }
+}

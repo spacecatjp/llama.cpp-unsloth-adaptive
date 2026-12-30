@@ -1,0 +1,35 @@
+日本語ガイド
+実験版のローカルAPIサーバーです。署名なし。Windows x64、AVX2対応CPU、CUDA 13に対応したNVIDIAドライバーとGPUが必要です。
+推論の測定には旧版 v0.1.0 を使用しています。
+必要に応じてMicrosoft Visual C++ x64再頒布可能パッケージを導入してください。
+https://aka.ms/vc14/vc_redist.x64.exe
+
+1. ZIPを新しい書き込み可能なフォルダーにすべて展開します。Unsloth Desktopに上書きしないでください。
+2. 下記の配布元と条件を確認し、setup-cuda.cmd を実行します。Yで進むと初回に公式のZIPを2本取得します（計約823 MB）。
+   curl.exe と Windows PowerShellを使い、SHA-256を検証してGPU用DLLを3本展開します。作業用の空き容量はモデルとは別に2 GB程度を推奨します。
+   オフラインの場合は下記の2本のZIPをファイル名を変えずにこのフォルダーに置いてください。
+   完了時にCUDA0とGPU名が表示されることを確認します。表示されなければドライバー、GPU、ランタイムを確認してください。
+3. モデルは別途用意します。分割GGUFの2本を同じフォルダーに置き、00001-of-00002.gguf のファイルを start-adaptive.cmd にドラッグ＆ドロップします。
+   コンソールでサーバーの準備完了を待ちます。開いたまま test-adaptive.cmd を実行して日本語のサンプルを送信します。終了はサーバーのウィンドウで Ctrl+C。
+4. APIを使う場合は下記の接続情報を使用してください。Web画面はありません。初期設定はローカル限定、認証なし。ほかの端末には公開しないでください。
+   起動時のコンテキスト長は8192で、記事のベンチマークとは条件が異なります。MTP対応モデルを使用してください。
+   説明文では最大1、コードでは最大3に切り替えます。コードブロックのない出力では判定を誤る場合があります。
+
+English quick start
+Extract into a new writable folder. This unsigned experimental server requires Windows x64, AVX2, a compatible NVIDIA GPU and a CUDA 13 capable driver.
+Run setup-cuda.cmd and confirm with Y to download and verify two official archives. Check that CUDA0 is listed.
+Drag the first Qwen4 GGUF shard onto start-adaptive.cmd. Keep both shards together. Wait for startup and run test-adaptive.cmd.
+Use Ctrl+C to stop. Local API only. No web UI. No model or GPU DLLs in this ZIP. The launcher uses an 8192-token context.
+This package is an independent build. It does not modify Unsloth Desktop.
+
+Base URL    http://127.0.0.1:18993/v1
+Model ID    adaptive-mtp
+Example     example.json
+Model       https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/1fd6d135325831c0cfa7178c95a564cf1eee89bc/UD-Q4_K_XL
+
+GPU components / GPU用DLLの取得先
+Unsloth ggml-cuda.dll
+https://github.com/unslothai/llama.cpp/releases/download/b13729-mix-2232914/app-b13729-mix-2232914-windows-x64-cuda13-newer.zip
+NVIDIA cuBLAS 13.0.0.19 (cublas64_13.dll, cublasLt64_13.dll)
+https://developer.download.nvidia.com/compute/cuda/redist/libcublas/windows-x86_64/libcublas-windows-x86_64-13.0.0.19-archive.zip
+NVIDIA license terms https://docs.nvidia.com/cuda/archive/13.0.0/eula/index.html

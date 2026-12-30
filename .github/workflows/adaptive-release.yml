@@ -1,0 +1,63 @@
+name: Adaptive MTP release
+on:
+  push:
+    tags: ['v*.*.*-adaptive-mtp']
+permissions:
+  contents: read
+jobs:
+  build:
+    if: github.repository == 'spacecatjp/llama.cpp-unsloth-adaptive'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - if: runner.os == 'Windows'
+        shell: cmd
+        run: |
+          call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\Common7\Tools\VsDevCmd.bat" -arch=x64
+          set CL=/utf-8
+          python scripts/adaptive/build.py
+      - if: runner.os != 'Windows'
+        run: python3 scripts/adaptive/build.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: adaptive-${{ matrix.os }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: adaptive-*
+          merge-multiple: true
+          path: dist
+      - name: Publish tested packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cd dist
+          base="llama-server-adaptive-mtp-${GITHUB_REF_NAME%-adaptive-mtp}"
+          files=("$base-windows-x64-cuda13.zip" "$base-ubuntu-24.04-x64-cpu.tar.gz" "$base-macos-arm64-metal.tar.gz")
+          sha256sum "${files[@]}" > SHA256SUMS.txt
+          cat > ../notes.md <<EOF
+          Adaptive MTP for Qwen4 · [Source and build scripts](https://github.com/$GH_REPO/tree/$GITHUB_SHA/scripts/adaptive) · GNU AGPL v3
+
+          * Windows x64 AVX2: extract ZIP, run setup-cuda.cmd (NVIDIA CUDA 13, ~823 MB), drag the first GGUF onto start-adaptive.cmd, then run test-adaptive.cmd.
+          * Ubuntu 24.04 x64 AVX2 (CPU only) / macOS 15 Apple Silicon (Metal): extract with tar -xzf, enter the directory, run ./start-adaptive.sh /path/to/first.gguf then ./test-adaptive.sh in another terminal.
+
+          Keep all model shards together. Local API at http://127.0.0.1:18993/v1 (adaptive-mtp). Unsigned experimental builds. No model included. CI checks the depth selector and executable startup, not GPU inference.
+          EOF
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "Adaptive MTP ${GITHUB_REF_NAME%-adaptive-mtp}" --notes-file ../notes.md "${files[@]}" SHA256SUMS.txt
