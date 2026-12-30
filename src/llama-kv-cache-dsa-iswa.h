@@ -14,6 +14,7 @@ class llama_kv_cache_dsa_iswa : public llama_memory_i {
 public:
     llama_kv_cache_dsa_iswa(
             const llama_model & model,
+                         bool   no_alloc,
                     ggml_type   type_k,
                     ggml_type   type_v,
                          bool   v_trans,
@@ -23,10 +24,11 @@ public:
                      uint32_t   kv_size,
                      uint32_t   n_seq_max,
                      uint32_t   n_ubatch,
-                     uint32_t   n_pad,
         const layer_filter_cb & filter_mla,
         const layer_filter_cb & filter_lid,
-        const  layer_reuse_cb & reuse);
+        const  layer_reuse_cb & reuse,
+                 const char *   mmap_dir = nullptr,
+        const layer_filter_cb & filter_mmap = nullptr);
 
     ~llama_kv_cache_dsa_iswa() = default;
 
@@ -45,6 +47,11 @@ public:
 
     bool get_can_shift() const override;
 
+    // [TAG_PREEMPT] the cells a caller plans capacity for are the kv_dsa cache's
+    bool shares_cells() const override { return kv_dsa->shares_cells(); }
+
+    int32_t n_cells_used(const llama_seq_id * seq_free, size_t n_seq_free, int32_t * n_reclaimable) const override { return kv_dsa->n_cells_used(seq_free, n_seq_free, n_reclaimable); }
+
     void clear(bool data) override;
 
     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
@@ -55,8 +62,13 @@ public:
 
     llama_pos seq_pos_min(llama_seq_id seq_id) const override;
     llama_pos seq_pos_max(llama_seq_id seq_id) const override;
+    llama_pos seq_window_start(llama_seq_id seq_id, llama_pos p_end) const override { return kv_dsa->seq_window_start(seq_id, p_end); }
+    uint32_t window_seqs(uint32_t n_want) override { return kv_dsa->window_seqs(n_want); }
+    bool window_stats(llama_memory_window_info & info) const override { return kv_dsa->window_stats(info); }
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
+
+    uint32_t n_layers_in_file() const override;
 
     // state write/load
 

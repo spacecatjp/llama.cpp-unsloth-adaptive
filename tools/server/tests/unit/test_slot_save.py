@@ -195,6 +195,10 @@ def test_slot_erase():
     assert match_regex("(Whiskers|Flana)+", res.body["content"])
     assert res.body["timings"]["prompt_n"] == 21  # all tokens are processed
 
+    # out-of-range id is rejected, not wrapped
+    res = server.make_request("POST", f"/slots/{server.n_slots}?action=erase")
+    assert res.status_code == 400
+
     # erase slot 1
     res = server.make_request("POST", "/slots/1?action=erase")
     assert res.status_code == 200
@@ -217,8 +221,8 @@ def test_slot_erase():
 # Erase remains gated on the slot's content.
 #
 
-IMG_URL_CAT = "https://huggingface.co/ggml-org/tinygemma3-GGUF/resolve/main/test/91_cat.png"
-IMG_URL_TRUCK = "https://huggingface.co/ggml-org/tinygemma3-GGUF/resolve/main/test/11_truck.png"
+IMG_URL_CAT = "https://huggingface.co/ggml-org-dev/tinygemma3-GGUF/resolve/main/test/91_cat.png"
+IMG_URL_TRUCK = "https://huggingface.co/ggml-org-dev/tinygemma3-GGUF/resolve/main/test/11_truck.png"
 
 
 def _get_img_base64(url: str) -> str:
@@ -601,7 +605,9 @@ def test_slot_restore_media_file_without_mmproj(mmproj_server):
 
 
 @pytest.fixture
-def swa_server():
+def swa_server(monkeypatch):
+    # these tests are about the checkpoints. By default a prompt shorter than the window needs none, the live state holds all of it
+    monkeypatch.setenv("LLAMA_SERVER_SWA_LIVE_REUSE", "0")
     swa = ServerPreset.tinygemma3()
     swa.slot_save_path = "./tmp"
     swa.temperature = 0.0
@@ -780,12 +786,45 @@ def test_slot_restore_damaged_checkpoint_appendix(swa_server, damage):
         assert res.body["timings"]["prompt_n"] > n_live
 
 
+# by default the slot file alone is enough for a prompt shorter than the window, also when its checkpoints are damaged
+def test_slot_restore_without_checkpoints_reuses_live_state(swa_server, monkeypatch):
+    monkeypatch.setenv("LLAMA_SERVER_SWA_LIVE_REUSE", "1")
+    server = swa_server
+    server.start()
+
+    def complete(end):
+        res = server.make_request("POST", "/completion", data={
+            "prompt": "The quick brown fox jumps over the lazy dog. " * 20 + end,
+            "id_slot": 1,
+            "cache_prompt": True,
+            "n_predict": 16,
+        })
+        assert res.status_code == 200
+        return res.body["timings"]["prompt_n"], res.body["content"]
+
+    want = complete("But the second ending was different and sad.")
+    assert server.make_request("POST", "/slots/1?action=erase").status_code == 200
+    complete("The first ending of this story is a happy one.")
+    assert server.make_request("POST", "/slots/1?action=save", data={"filename": "ckpt_none.bin"}).status_code == 200
+
+    path = os.path.join(server.slot_save_path, "ckpt_none.bin")
+    with open(path, "rb") as f:
+        data = f.read()
+    with open(path, "wb") as f:
+        f.write(data[:parse_ckpt_appendix(data)[0]])
+
+    assert server.make_request("POST", "/slots/1?action=restore", data={"filename": "ckpt_none.bin"}).status_code == 200
+    n_read, content = complete("But the second ending was different and sad.")
+    assert n_read < want[0] / 4
+    assert content == want[1]
+
+
 # the draft blobs of the checkpoint appendix are not covered by the main payload checks,
 # so restoring into a server with another draft KV cache type must not abort
 @pytest.mark.parametrize("ctkd_restore", ["f16", "q8_0"])
 def test_slot_restore_checkpoints_draft_kv_type_change(swa_server, ctkd_restore):
     server = swa_server
-    server.model_draft_hf_repo = "ggml-org/tinygemma3-GGUF:Q8_0"  # same file as the target, already in the HF cache
+    server.model_draft_hf_repo = "ggml-org-dev/tinygemma3-GGUF:Q8_0"  # same file as the target, already in the HF cache
     server.spec_type = "draft-simple"
     server.ctkd = "f16"
     server.start()

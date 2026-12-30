@@ -11,6 +11,14 @@
 #include <string.h> // memcpy
 #include <math.h>   // fabsf
 
+// Read a thread local variable only in functions with this: clang keeps values in XMM16-31 over the call that fetches its
+// address (__tls_get_addr), which may overwrite them the first time a thread comes by.
+#if defined(__GNUC__) || defined(__clang__)
+#define GGML_CPU_TLS_READER __attribute__((noinline))
+#else
+#define GGML_CPU_TLS_READER
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -30,7 +38,7 @@ struct ggml_compute_params {
 };
 
 
-#if defined(_MSC_VER)
+#if defined(_MSC_VER) && !defined(__clang__)
 
 #define m512bh(p) p
 #define m512i(p) p
@@ -345,7 +353,7 @@ static inline int32x4_t ggml_nvfp4_dot8(const int8x8_t q4_lo, const int8x8_t q8_
 #include <immintrin.h>
 #endif
 
-#ifdef __riscv_v_intrinsic
+#if defined(__riscv_v)
 #include <riscv_vector.h>
 #endif
 
@@ -487,7 +495,7 @@ inline static int16x8_t vec_padd_s16(int16x8_t a, int16x8_t b) {
 
 inline static int32x4_t vec_paddl_s16(int16x8_t a) {
     const int16x8_t v_ones = vec_splats((int16_t)1);
-    return vec_mule(a, v_ones) + vec_mulo(a, v_ones);
+    return vec_meadd(a, v_ones, vec_mulo(a, v_ones));
 }
 
 /**
@@ -507,9 +515,14 @@ inline static int16x8_t ggml_vec_dot_s16(int16x8_t acc, int8x16_t a, int8x16_t b
     return vec_meadd(a, b, vec_moadd(a, b, acc));
 }
 
+// a * b, each pair of 16-bit products summed into one 32-bit lane
+inline static int32x4_t ggml_vec_madd_s16(int16x8_t a, int16x8_t b) {
+    return vec_meadd(a, b, vec_mulo(a, b));
+}
+
 inline static int32x4_t ggml_vec_dot_s32(int32x4_t acc, int8x16_t a, int8x16_t b) {
-    const int16x8_t p = vec_mule(a, b) + vec_mulo(a, b);
-    return acc + (vec_unpackh(p) + vec_unpackl(p));
+    const int16x8_t p = vec_meadd(a, b, vec_mulo(a, b));
+    return acc + ggml_vec_madd_s16(p, vec_splats((int16_t)1));
 }
 
 #endif
@@ -534,6 +547,9 @@ void ggml_barrier(struct ggml_threadpool * tp);
 
 void ggml_threadpool_chunk_set(struct ggml_threadpool * tp, int value);
 int  ggml_threadpool_chunk_add(struct ggml_threadpool * tp, int value);
+
+// the internal ops of the CPU backend (see ggml_custom_4d)
+bool ggml_cpu_internal_op_supported(const char * id);
 
 #ifdef __cplusplus
 }

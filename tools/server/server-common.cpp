@@ -1,3 +1,4 @@
+#include "arg.h"
 #include "common.h"
 #include "download.h"
 #include "log.h"
@@ -6,11 +7,22 @@
 #include "mtmd-helper.h"
 #include "chat.h"
 #include "base64.hpp"
+#include "hash/hash.h"
 
 #include "server-common.h"
+#include "server-slot-sched.h"
+#include "../../src/llama-ext.h" // staging API: llama_model_n_devices, llama_model_get_device
 
+#include <cpp-httplib/httplib.h>
+
+#include <algorithm>
+#include <cctype>
+#include <cerrno>
+#include <cmath>
+#include <cstdlib>
 #include <filesystem>
 #include <random>
+#include <set>
 #include <sstream>
 #include <fstream>
 #include <limits>
@@ -45,6 +57,8 @@
 #elif defined(__APPLE__) && defined(__MACH__)
 #include <mach-o/dyld.h>
 #include <limits.h>
+#include <mach/mach.h>
+#include <sys/sysctl.h>
 #else
 #include <unistd.h>
 #endif
@@ -188,16 +202,32 @@ std::string gen_tool_call_id() {
     return random_string();
 }
 
-const char * get_media_marker() {
+std::string get_media_marker(bool use_global) {
+    if (!use_global) {
+        return std::string("<__media_") + random_string() + "__>";
+    }
     static const std::string marker = []() {
         // allow user to pin a reproducible marker via env var
         const char * env = getenv("LLAMA_MEDIA_MARKER");
         if (env && env[0] != '\0') {
             return std::string(env);
         }
-        return std::string("<__media_") + random_string() + "__>";
+        return get_media_marker(false);
     }();
-    return marker.c_str();
+    return marker;
+}
+
+//
+// audio utils
+//
+
+std::string pcm_f32_to_s16(const float * samples, size_t n) {
+    std::string bytes(n * sizeof(int16_t), '\0');
+    for (size_t i = 0; i < n; i++) {
+        const int16_t v = (int16_t) std::lround(std::max(-1.0f, std::min(1.0f, samples[i])) * 32767.0f);
+        memcpy(&bytes[2 * i], &v, sizeof(v));
+    }
+    return bytes;
 }
 
 //
@@ -219,6 +249,11 @@ std::vector<std::string> server_model_output_modalities(common_decision_type dec
         case COMMON_DECISION_TYPE_LFM2_D1:
         case COMMON_DECISION_TYPE_LFM2_D1_OMNI:
         case COMMON_DECISION_TYPE_H2O_LIGHTNING:
+        case COMMON_DECISION_TYPE_NEMOTRON_DECISION:
+        case COMMON_DECISION_TYPE_MINICPM_OCR_JEV:
+        case COMMON_DECISION_TYPE_LFM3_D1:
+        case COMMON_DECISION_TYPE_LFM3_D1_OMNI:
+        case COMMON_DECISION_TYPE_CLEF_OMNI:
             out = {"decisions"};
             break;
         case COMMON_DECISION_TYPE_GRANITE_SWITCH:
@@ -285,10 +320,9 @@ bool lora_should_clear_cache(
         const std::vector<common_adapter_lora_info> & current,
         const std::vector<common_adapter_lora_info> & next) {
 
-    // This should always be called after determining that the two sets are
-    // _not_ equal. This assert is therefore some slightly wasted work and
-    // should be safe to remove as long as this method is called correctly.
-    GGML_ASSERT(!are_lora_equal(current, next));
+    if (are_lora_equal(current, next)) {
+        return false;
+    }
 
     return (
         !(lora_get_enabled_ids(current).empty() || lora_all_alora(current)) ||
@@ -608,6 +642,12 @@ const mtmd::input_chunk_ptr & server_tokens::find_chunk(size_t idx) const {
     throw std::runtime_error("Chunk not found");
 }
 
+size_t server_tokens::chunk_n_tokens_at(size_t idx) const {
+    auto it = map_idx_to_media.find(idx);
+
+    return it == map_idx_to_media.end() ? 0 : mtmd_input_chunk_get_n_tokens(it->second.get());
+}
+
 std::pair<const mtmd::input_chunk_ptr *, size_t> server_tokens::find_next_media_chunk(size_t idx) const {
     auto it = map_idx_to_media.upper_bound(idx);
     if (it != map_idx_to_media.end()) {
@@ -865,6 +905,27 @@ size_t server_tokens::get_common_prefix(const server_tokens & b) const {
     return max_idx; // all tokens are equal
 }
 
+server_tokens::prompt_hash server_tokens::get_hash() const {
+    std::string buf;
+    const auto append = [&buf](const void * data, size_t len) {
+        buf.append((const char *) data, len);
+    };
+
+    // the size first, so the media fields cannot pass for tokens
+    const uint64_t n_tokens = tokens.size();
+    append(&n_tokens, sizeof(n_tokens));
+    append(tokens.data(), tokens.size() * sizeof(llama_token));
+
+    for (const auto & [idx, chunk] : map_idx_to_media) {
+        const std::string_view id = mtmd_input_chunk_get_id(chunk.get());
+        const uint64_t fields[]   = { idx, mtmd_input_chunk_get_n_tokens(chunk.get()), id.size() };
+        append(fields, sizeof(fields));
+        append(id.data(), id.size());
+    }
+
+    return hash_sha256(buf.data(), buf.size());
+}
+
 common_chat_msg_spans server_tokens::find_message_spans(const common_chat_msg_delimiters & delims) const {
     std::map<size_t, size_t> skips;
     for (const auto & it : map_idx_to_media) {
@@ -1048,15 +1109,13 @@ size_t validate_utf8(const std::string& text) {
     return len;
 }
 
-server_tokens process_mtmd_prompt(
+static void load_mtmd_bitmaps(
         mtmd_context * mctx,
-        const std::string & prompt,
         const std::vector<raw_buffer> & files,
         const mtmd_helper_init_opt & init_opt,
-        bool is_placeholder) {
-    // these will be freed upon going out of scope
-    mtmd::bitmaps bitmaps;
-    std::vector<mtmd_helper::video_ptr> videos;
+        bool is_placeholder,
+        mtmd::bitmaps & bitmaps,
+        std::vector<mtmd_helper::video_ptr> & videos) {
     for (auto & file : files) {
         auto out = mtmd_helper_bitmap_init_from_buf(mctx, file.data(), file.size(), is_placeholder, init_opt);
         if (!out.bitmap) {
@@ -1067,6 +1126,18 @@ server_tokens process_mtmd_prompt(
             videos.emplace_back(out.video_ctx);
         }
     }
+}
+
+server_tokens process_mtmd_prompt(
+        mtmd_context * mctx,
+        const std::string & prompt,
+        const std::vector<raw_buffer> & files,
+        const mtmd_helper_init_opt & init_opt,
+        bool is_placeholder) {
+    // these will be freed upon going out of scope
+    mtmd::bitmaps bitmaps;
+    std::vector<mtmd_helper::video_ptr> videos;
+    load_mtmd_bitmaps(mctx, files, init_opt, is_placeholder, bitmaps, videos);
     // process prompt
     std::vector<server_tokens> inputs;
     // multimodal
@@ -1088,6 +1159,90 @@ server_tokens process_mtmd_prompt(
     }
     auto result = server_tokens(chunks, true);
     return result;
+}
+
+server_tokens tokenize_chat_prompt(
+        const llama_vocab * vocab,
+        mtmd_context * mctx,
+        const common_chat_session & session,
+        const std::vector<raw_buffer> & files,
+        bool chat_input_special,
+        const mtmd_helper_init_opt & init_opt,
+        bool is_placeholder) {
+    // with chat_input_special, the whole prompt is one template part
+    const common_chat_prompt prompt = chat_input_special ? common_chat_prompt(session.prompt().str()) : session.prompt();
+
+    if (mctx == nullptr) {
+        // BOS and EOS go around the whole sequence, not around each part (same as mtmd_tokenize)
+        llama_tokens tokens;
+        if (llama_vocab_get_add_bos(vocab)) {
+            tokens.push_back(llama_vocab_bos(vocab));
+        }
+        for (const auto & part : prompt.parts) {
+            auto tmp = common_tokenize(vocab, part.text, /* add_special */ false, /* parse_special */ !part.is_input());
+            tokens.insert(tokens.end(), tmp.begin(), tmp.end());
+        }
+        if (llama_vocab_get_add_eos(vocab)) {
+            tokens.push_back(llama_vocab_eos(vocab));
+        }
+        return server_tokens(tokens, false);
+    }
+
+    // the marker is new for each request, so user text cannot contain it
+    // search the text of every part: jinja ops like replace() or join() can drop COMMON_CHAT_MARK_MEDIA but keep the marker text
+    struct segment {
+        std::string text;
+        bool        is_input;
+        bool        is_media;
+    };
+    std::vector<segment> segs;
+    const std::string & marker = session.media_marker();
+    for (const auto & part : prompt.parts) {
+        size_t start = 0;
+        if (!marker.empty()) {
+            size_t pos;
+            while ((pos = part.text.find(marker, start)) != std::string::npos) {
+                if (pos > start) {
+                    segs.push_back({ part.text.substr(start, pos - start), part.is_input(), false });
+                }
+                segs.push_back({ "", false, true });
+                start = pos + marker.size();
+            }
+        }
+        if (start < part.text.size()) {
+            segs.push_back({ part.text.substr(start), part.is_input(), false });
+        }
+    }
+
+    const size_t n_media = std::count_if(segs.begin(), segs.end(), [](const segment & s) { return s.is_media; });
+    if (n_media != files.size()) {
+        throw std::invalid_argument(string_format("number of media markers in the prompt (%zu) does not match number of media files (%zu)", n_media, files.size()));
+    }
+
+    // these will be freed upon going out of scope
+    mtmd::bitmaps bitmaps;
+    std::vector<mtmd_helper::video_ptr> videos;
+    load_mtmd_bitmaps(mctx, files, init_opt, is_placeholder, bitmaps, videos);
+
+    std::vector<mtmd_input_text> texts(segs.size());
+    std::vector<mtmd_input_part> parts(segs.size());
+    std::vector<const mtmd_input_part *> parts_ptr(segs.size());
+    size_t i_bm = 0;
+    for (size_t i = 0; i < segs.size(); i++) {
+        if (segs[i].is_media) {
+            parts[i] = { nullptr, bitmaps.entries[i_bm++].ptr.get() };
+        } else {
+            texts[i] = { segs[i].text.data(), segs[i].text.size(), /* add_special */ false, /* parse_special */ !segs[i].is_input };
+            parts[i] = { &texts[i], nullptr };
+        }
+        parts_ptr[i] = &parts[i];
+    }
+
+    mtmd::input_chunks chunks(mtmd_input_chunks_init());
+    if (mtmd_tokenize_from_parts(mctx, chunks.ptr.get(), parts_ptr.data(), parts_ptr.size(), /* add_special */ true) != 0) {
+        throw std::runtime_error("Failed to tokenize prompt");
+    }
+    return server_tokens(chunks, true);
 }
 
 /**
@@ -1197,10 +1352,55 @@ json oaicompat_completion_params_parse(const json & body) {
 // - file:// for local files (only allowed if media_path is set)
 // - data: for base64 encoded data with uri scheme (e.g. data:image/png;base64,...)
 // - raw base64 encoded data
+static bool ipv4_is_public(const unsigned char * b) {
+    return !(b[0] == 0 || b[0] == 10 || b[0] == 127 || b[0] >= 224 // this network, private, loopback, multicast, reserved
+        || (b[0] == 100 && (b[1] & 0xc0) == 64)                    // 100.64.0.0/10 CGNAT
+        || (b[0] == 169 && b[1] == 254)                            // link-local, cloud metadata
+        || (b[0] == 172 && (b[1] & 0xf0) == 16)                    // 172.16.0.0/12
+        || (b[0] == 192 && b[1] == 168)                            // 192.168.0.0/16
+        || (b[0] == 192 && b[1] == 0 && b[2] == 0)                 // 192.0.0.0/24
+        || (b[0] == 198 && (b[1] & 0xfe) == 18));                  // 198.18.0.0/15
+}
+
+bool server_addr_is_public(const std::string & addr) {
+    unsigned char b[16];
+    if (inet_pton(AF_INET, addr.c_str(), b) == 1) {
+        return ipv4_is_public(b);
+    }
+    if (inet_pton(AF_INET6, addr.c_str(), b) != 1) {
+        return false; // e.g. scoped address "fe80::1%eth0"
+    }
+    static const unsigned char v4_mapped[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+    static const unsigned char nat64[12]     = {0, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0};
+    static const unsigned char zero[12]      = {};
+    if (memcmp(b, v4_mapped, 12) == 0 || memcmp(b, nat64, 12) == 0) {
+        return ipv4_is_public(b + 12);
+    }
+    return memcmp(b, zero, 12) != 0                 // ::/96: unspecified, loopback, IPv4-compatible
+        && (b[0] & 0xfe) != 0xfc                    // fc00::/7 unique local
+        && !(b[0] == 0xfe && (b[1] & 0x80) == 0x80) // fe80::/10 link-local, fec0::/10 site-local
+        && b[0] != 0xff;                            // multicast
+}
+
+std::string server_resolve_public_addr(const std::string & host, bool allow_private) {
+    std::vector<std::string> addrs;
+    httplib::hosted_at(host, addrs);
+    if (addrs.empty()) {
+        throw std::invalid_argument("cannot resolve host: " + host);
+    }
+    for (const auto & addr : addrs) {
+        if (!allow_private && !server_addr_is_public(addr)) {
+            throw std::invalid_argument("host is not a public address: " + host);
+        }
+    }
+    return addrs[0];
+}
+
 void handle_media(
         std::vector<raw_buffer> & out_files,
         const std::string & url,
-        const std::string & media_path) {
+        const std::string & media_path,
+        bool allow_private_urls) {
     if (!media_path.empty()) {
         // should already be enforced by arg.cpp, but checking just in case
         GGML_ASSERT(media_path.back() == DIRECTORY_SEPARATOR);
@@ -1212,6 +1412,9 @@ void handle_media(
         common_remote_params params;
         params.max_size = 1024 * 1024 * 10; // 10MB
         params.timeout  = 10; // seconds
+        params.resolve_host = [allow_private_urls](const std::string & host) {
+            return server_resolve_public_addr(host, allow_private_urls);
+        };
         SRV_INF("downloading image from '%s'\n", url.c_str());
         auto res = common_remote_get_content(url, params);
         if (200 <= res.first && res.first < 300) {
@@ -1268,20 +1471,24 @@ void handle_media(
     }
 }
 // load media files from an OAI content array, then replace each media part with a media marker text part
-static void oaicompat_content_load_media(json & content, const server_chat_params & opt, std::vector<raw_buffer> & out_files) {
+static void oaicompat_content_load_media(json & content, const server_chat_params & opt, std::vector<raw_buffer> & out_files, const std::string & marker, bool allow_media_marker_parts = false, bool allow_thinking = false) {
     for (auto & p : content) {
         std::string type = json_value(p, "type", std::string());
-        if (type == "image_url") {
+        if (type == "media_marker" && allow_media_marker_parts) {
+            // the caller already put the file in out_files
+            p["text"] = marker;
+
+        } else if (type == "image_url") {
             if (!opt.allow_image) {
                 throw std::runtime_error("image input is not supported - hint: if this is unexpected, you may need to provide the mmproj");
             }
 
             json image_url = json_value(p, "image_url", json::object());
             std::string url = json_value(image_url, "url", std::string());
-            handle_media(out_files, url, opt.media_path);
+            handle_media(out_files, url, opt.media_path, opt.media_allow_private_urls);
 
             p["type"] = "media_marker";
-            p["text"] = get_media_marker();
+            p["text"] = marker;
             p.erase("image_url");
 
         } else if (type == "input_audio") {
@@ -1293,10 +1500,10 @@ static void oaicompat_content_load_media(json & content, const server_chat_param
             json input_audio = json_value(p, "input_audio", json::object());
             std::string url  = json_value(input_audio, "data",
                                     json_value(input_audio, "url", std::string()));
-            handle_media(out_files, url, opt.media_path);
+            handle_media(out_files, url, opt.media_path, opt.media_allow_private_urls);
 
             p["type"] = "media_marker";
-            p["text"] = get_media_marker();
+            p["text"] = marker;
             p.erase("input_audio");
 
         } else if (type == "input_video" || type == "video_url") {
@@ -1308,14 +1515,14 @@ static void oaicompat_content_load_media(json & content, const server_chat_param
             json input_video = json_value(p, type, json::object());
             std::string url  = json_value(input_video, "data",
                                     json_value(input_video, "url", std::string()));
-            handle_media(out_files, url, opt.media_path);
+            handle_media(out_files, url, opt.media_path, opt.media_allow_private_urls);
 
             p["type"] = "media_marker";
-            p["text"] = get_media_marker();
+            p["text"] = marker;
             p.erase("input_video");
             p.erase("video_url");
 
-        } else if (type != "text") {
+        } else if (type != "text" && type != "tool_reference" && !(type == "thinking" && allow_thinking)) {
             throw std::invalid_argument("unsupported content[].type");
         }
     }
@@ -1327,7 +1534,7 @@ server_tokens tokenize_oai_content_array(const llama_vocab * vocab, mtmd_context
     }
 
     std::vector<raw_buffer> files;
-    oaicompat_content_load_media(content, opt, files);
+    oaicompat_content_load_media(content, opt, files, get_media_marker());
 
     std::string prompt;
     for (const auto & p : content) {
@@ -1347,14 +1554,15 @@ json oaicompat_chat_params_parse(
     json & body, /* openai api json semantics */
     const server_chat_params & opt,
     std::vector<raw_buffer> & out_files,
-    common_chat_session & out_session)
+    common_chat_session & out_session,
+    bool allow_media_marker_parts)
 {
     json llama_params;
 
     auto tools = json_value(body, "tools", json());
     auto has_tools = tools.is_array() && !tools.empty();
     auto stream = json_value(body, "stream", false);
-    auto tool_choice = json_value(body, "tool_choice", std::string("auto"));
+    auto tool_choice = json_value(body, "tool_choice", json("auto"));
 
     if (!opt.use_jinja) {
         if (has_tools) {
@@ -1387,11 +1595,21 @@ json oaicompat_chat_params_parse(
                 json_schema = json_value(response_format, "schema", json::object());
             }
         } else if (response_type == "json_schema") {
-            auto schema_wrapper = json_value(response_format, "json_schema", json::object());
-            json_schema = json_value(schema_wrapper, "schema", json::object());
+            if (response_format.contains("json_schema")) {
+                auto schema_wrapper = json_value(response_format, "json_schema", json::object());
+                json_schema = json_value(schema_wrapper, "schema", json::object());
+            } else {
+                json_schema = json_value(response_format, "schema", json::object());
+            }
         } else if (!response_type.empty() && response_type != "text") {
-            throw std::invalid_argument("response_format type must be one of \"text\" or \"json_object\", but got: " + response_type);
+            throw std::invalid_argument("response_format type must be one of \"text\", \"json_object\" or \"json_schema\", but got: " + response_type);
         }
+    }
+
+    // fall back to --json-schema if the request doesn't overwrite it
+    bool use_tools = has_tools && tool_choice != "none";
+    if (!opt.json_schema.empty() && !use_tools && json_schema.is_null() && grammar.empty() && !body.contains("response_format")) {
+        json_schema = json::parse(opt.json_schema);
     }
 
     // an absent or empty schema means any object
@@ -1407,6 +1625,8 @@ json oaicompat_chat_params_parse(
     if (!messages.is_array()) {
         throw std::invalid_argument("Expected 'messages' to be an array");
     }
+    // new marker for each request, so the user cannot type it in the message text
+    const std::string media_marker = get_media_marker(false);
     for (auto & msg : messages) {
         std::string role = json_value(msg, "role", std::string());
         if (role != "assistant" && !msg.contains("content")) {
@@ -1429,7 +1649,7 @@ json oaicompat_chat_params_parse(
             throw std::invalid_argument("Expected 'content' to be a string or an array");
         }
 
-        oaicompat_content_load_media(content, opt, out_files);
+        oaicompat_content_load_media(content, opt, out_files, media_marker, allow_media_marker_parts, role == "assistant");
     }
 
     auto caps = common_chat_templates_get_caps(opt.tmpls.get());
@@ -1437,11 +1657,12 @@ json oaicompat_chat_params_parse(
     common_chat_templates_inputs inputs;
     inputs.messages               = common_chat_msgs_parse_oaicompat(messages);
     inputs.tools                  = common_chat_tools_parse_oaicompat(tools);
-    inputs.tool_choice            = common_chat_tool_choice_parse_oaicompat(tool_choice);
+    inputs.tool_choice            = common_chat_tool_choice_parse_oaicompat(tool_choice, inputs.tools);
+    inputs.prompt_hints           = json_value(body, "prompt_hints", opt.prompt_hints);
     inputs.json_schema            = json_schema.is_null() ? "" : json_schema.dump();
     inputs.grammar                = grammar;
     inputs.use_jinja              = opt.use_jinja;
-    inputs.parallel_tool_calls    = json_value(body, "parallel_tool_calls", caps["supports_parallel_tool_calls"]);
+    inputs.parallel_tool_calls    = json_value(body, "parallel_tool_calls", caps.at("supports_parallel_tool_calls").get<bool>());
     inputs.add_generation_prompt  = json_value(body, "add_generation_prompt", true);
     inputs.continue_final_message = body.contains("continue_final_message") ?
         common_chat_continuation_parse(body.at("continue_final_message")) :
@@ -1472,6 +1693,10 @@ json oaicompat_chat_params_parse(
         if (body.contains("grammar")) {
             throw std::invalid_argument("Cannot use custom grammar constraints with tools.");
         }
+        if (!json_schema.is_null()) {
+            // only a few models natively support response_format and tools, but none have support yet
+            throw std::invalid_argument("Cannot use response_format or json_schema with tools.");
+        }
     }
 
     // merge the template args provided from command line with the args provided in the user request
@@ -1491,13 +1716,23 @@ json oaicompat_chat_params_parse(
         throw std::invalid_argument("invalid type for \"enable_thinking\" (expected boolean, got string)");
     }
 
-    // Parse the OAI "reasoning_effort" field; "none" disables reasoning.
+    // Parse the OAI "reasoning_effort" field; "none" (or "off") disables reasoning.
     if (body.contains("reasoning_effort")) {
         auto reasoning_effort = json_value(body, "reasoning_effort", std::string(""));
-        if (reasoning_effort == "none") {
+        const auto levels = caps.at("reasoning_effort_levels").get<std::vector<std::string>>();
+        if (reasoning_effort == "none" || reasoning_effort == "off") {
             inputs.enable_thinking = false;
-            inputs.chat_template_kwargs.erase("reasoning_effort");
+            // Some models use reasoning_effort = none and some throw an exception, so check the model's list of effort levels first
+            if (std::find(levels.begin(), levels.end(), reasoning_effort) != levels.end()) {
+                inputs.chat_template_kwargs["reasoning_effort"] = json(reasoning_effort).dump();
+            } else {
+                inputs.chat_template_kwargs.erase("reasoning_effort");
+            }
         } else if (!reasoning_effort.empty()) {
+            const auto rejected = caps.at("reasoning_effort_rejected").get<std::vector<std::string>>();
+            if (std::find(rejected.begin(), rejected.end(), reasoning_effort) != rejected.end()) {
+                throw std::invalid_argument("reasoning_effort \"" + reasoning_effort + "\" is not supported by the chat template, supported levels: " + string_join(levels, ", "));
+            }
             inputs.chat_template_kwargs["reasoning_effort"] = json(reasoning_effort).dump();
         }
     }
@@ -1507,6 +1742,7 @@ json oaicompat_chat_params_parse(
     // Apply chat template to the list of messages
     common_chat_session_params session_params;
     session_params.echo = json_value(body, "echo", false);
+    session_params.media_marker = media_marker;
     out_session = common_chat_session(opt.tmpls.get(), vocab, inputs, session_params);
 
     llama_params["prompt"] = out_session.prompt().str();
@@ -1559,6 +1795,134 @@ json oaicompat_chat_params_parse(
     }
 
     return llama_params;
+}
+
+std::vector<size_t> tokens_byte_offsets(const llama_vocab * vocab, const llama_tokens & tokens, const std::string & text) {
+    // end of piece if it is at text[pos], else npos; the tokenizer can lowercase the text
+    auto match = [&](const std::string & piece, size_t pos) -> size_t {
+        if (pos > text.size() || piece.size() > text.size() - pos) {
+            return std::string::npos;
+        }
+        for (size_t i = 0; i < piece.size(); i++) {
+            if (std::tolower((unsigned char) piece[i]) != std::tolower((unsigned char) text[pos + i])) {
+                return std::string::npos;
+            }
+        }
+        return pos + piece.size();
+    };
+
+    std::vector<size_t> res;
+    res.reserve(tokens.size() + 1);
+
+    size_t pos = 0;
+    for (const llama_token tok : tokens) {
+        size_t start = pos;
+        size_t end   = match(common_token_to_piece(vocab, tok, true), pos);
+        if (end == std::string::npos) {
+            // BOS / EOS have an empty piece; the tokenizer can add or drop spaces
+            std::string piece = common_token_to_piece(vocab, tok, false);
+            const size_t n_space = piece.find_first_not_of(' ');
+            piece = n_space == std::string::npos ? "" : piece.substr(n_space);
+            if (!piece.empty()) {
+                start = std::min(text.find_first_not_of(" \t\r\n", pos), text.size());
+            }
+            end = match(piece, start);
+        }
+        if (end == std::string::npos) {
+            throw std::invalid_argument("cannot map byte offsets to the tokens of this model, use token positions instead");
+        }
+        res.push_back(start);
+        pos = end;
+    }
+    res.push_back(text.size());
+
+    return res;
+}
+
+void parse_pool_groups(
+        const json & groups,
+        size_t n_tokens,
+        const std::vector<size_t> * byte_offsets,
+        size_t n_spans_max,
+        std::vector<int32_t> & out_span,
+        std::vector<std::vector<int32_t>> & out_groups) {
+    if (!groups.is_array() || groups.empty()) {
+        throw std::invalid_argument("\"pool_groups\" must be a non-empty array of groups");
+    }
+
+    // [start, end) token ranges of each group
+    std::vector<std::vector<std::pair<size_t, size_t>>> ranges;
+    for (const auto & group : groups) {
+        if (!group.is_array() || group.empty()) {
+            throw std::invalid_argument("each group of \"pool_groups\" must be a non-empty array of [start, end) ranges");
+        }
+        auto & cur = ranges.emplace_back();
+        for (const auto & range : group) {
+            if (!range.is_array() || range.size() != 2 || !range[0].is_number_integer() || !range[1].is_number_integer() ||
+                range[0].get<int64_t>() < 0 || range[1].get<int64_t>() < 0) {
+                throw std::invalid_argument("each range of \"pool_groups\" must be [start, end) with start, end >= 0");
+            }
+            size_t start = range[0].get<int64_t>();
+            size_t end   = range[1].get<int64_t>();
+            const size_t n_max = byte_offsets ? byte_offsets->back() : n_tokens;
+            if (start >= end || end > n_max) {
+                throw std::invalid_argument(string_format("invalid range [%zu, %zu) in \"pool_groups\", it must be inside [0, %zu) and not empty", start, end, n_max));
+            }
+            if (byte_offsets) {
+                // the tokens that overlap the byte range
+                const auto & off = *byte_offsets;
+                size_t t0 = n_tokens;
+                for (size_t i = 0; i < n_tokens; i++) {
+                    if (off[i] < off[i + 1] && off[i] <= start) {
+                        t0 = i;
+                    }
+                }
+                size_t t1 = t0;
+                while (t1 < n_tokens && off[t1] < end) {
+                    t1++;
+                }
+                if (t0 >= t1) {
+                    throw std::invalid_argument(string_format("byte range [%zu, %zu) in \"pool_groups\" has no token", start, end));
+                }
+                start = t0;
+                end   = t1;
+            }
+            cur.emplace_back(start, end);
+        }
+    }
+
+    // cut at every range bound, each piece inside a range is one span
+    std::vector<bool> bound(n_tokens + 1, false);
+    std::vector<bool> used(n_tokens, false);
+    for (const auto & group : ranges) {
+        for (const auto & [start, end] : group) {
+            bound[start] = bound[end] = true;
+            std::fill(used.begin() + start, used.begin() + end, true);
+        }
+    }
+
+    out_span.assign(n_tokens, 0);
+    int32_t n_spans = 0;
+    for (size_t i = 0; i < n_tokens; i++) {
+        if (used[i]) {
+            n_spans += bound[i] || i == 0 || !used[i - 1];
+            out_span[i] = n_spans;
+        }
+    }
+    if ((size_t) n_spans > n_spans_max) {
+        throw std::invalid_argument(string_format("\"pool_groups\" is cut into %d spans, the max is %zu", n_spans, n_spans_max));
+    }
+
+    out_groups.clear();
+    for (const auto & group : ranges) {
+        std::set<int32_t> ids;
+        for (const auto & [start, end] : group) {
+            for (size_t i = start; i < end; i++) {
+                ids.insert(out_span[i]);
+            }
+        }
+        out_groups.emplace_back(ids.begin(), ids.end());
+    }
 }
 
 json format_embeddings_response_oaicompat(
@@ -1664,7 +2028,12 @@ std::vector<llama_token_data> get_token_probabilities(llama_context * ctx, int i
     const auto * logits = llama_get_logits_ith(ctx, idx);
     const llama_token * sampled_ids = llama_get_sampled_candidates_ith(ctx, idx);
 
-    const int n_logits = llama_get_sampled_logits_count_ith(ctx, idx);
+    int n_logits = llama_get_sampled_logits_count_ith(ctx, idx);
+    if (n_logits == 0) {
+        // no backend sampler returned logits for this output (a parked or logits-less sampler): the raw logits row
+        n_logits    = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
+        sampled_ids = nullptr;
+    }
 
     cur.resize(n_logits);
     if (sampled_ids) {
@@ -2139,7 +2508,7 @@ int server_subproc::read_output(server_subproc_stream stream, char * buf, size_t
 #endif
 }
 
-server_subproc::waiter::waiter() {
+server_fd_waiter::server_fd_waiter() {
 #ifndef _WIN32
     int fds[2];
     GGML_ASSERT(pipe(fds) == 0);
@@ -2151,21 +2520,37 @@ server_subproc::waiter::waiter() {
 #endif
 }
 
-server_subproc::waiter::~waiter() {
+server_fd_waiter::~server_fd_waiter() {
 #ifndef _WIN32
     close((int) wake_fd[0]);
     close((int) wake_fd[1]);
 #endif
 }
 
-void server_subproc::waiter::wake() {
+void server_fd_waiter::wake() {
 #ifndef _WIN32
     char c = 1;
     (void) !write((int) wake_fd[1], &c, 1);
 #endif
 }
 
-void server_subproc::waiter::wait(const std::vector<server_subproc *> & procs, std::vector<bool> & ready, int64_t timeout_ms) {
+void server_signal_notify(server_fd_waiter & waiter, std::atomic<int> & received, int sig) {
+    const int saved_errno = errno; // write() in wake() may change it
+    received.store(sig);
+    waiter.wake();
+    errno = saved_errno;
+}
+
+void server_signal_exit(const char * msg) {
+#ifdef _WIN32
+    fputs(msg, stderr);
+#else
+    (void) !write(STDERR_FILENO, msg, strlen(msg));
+#endif
+    std::_Exit(1);
+}
+
+void server_fd_waiter::wait(const std::vector<server_subproc *> & procs, std::vector<bool> & ready, int64_t timeout_ms) {
     ready.assign(procs.size(), false);
 #ifdef _WIN32
     // no waitable wait exists for anonymous pipes, so poll them in 50 ms steps
@@ -2227,6 +2612,222 @@ server_role::~server_role() {
     if (cmd_out) {
         fclose(cmd_out);
     }
+}
+
+std::string server_get_model_name(const common_params & params) {
+    if (!params.model_alias.empty()) {
+        // backward compat: use first alias as model name
+        return *params.model_alias.begin();
+    }
+    if (!params.model.get_name().empty()) {
+        return params.model.get_name();
+    }
+    if (!params.model.url.empty()) {
+        // -mu before the download: the path the model will be stored at
+        return common_get_default_local_path(params.model.url);
+    }
+    // fallback: derive model name from file name
+    return std::filesystem::path(params.model.path).filename().string();
+}
+
+int64_t server_cgroup_headroom(const std::string & proc_cgroup, const std::string & mountinfo, const std::string & root, int64_t & limit_out) {
+    limit_out = -1;
+    // a controller is bound to one hierarchy only: a v1 line that lists "memory" means v2 has no memory accounting
+    std::istringstream lines(proc_cgroup);
+    std::string line;
+    std::string v2_path;
+    std::string v1_path;
+    bool v1_memory = false;
+    while (std::getline(lines, line)) {
+        const size_t a = line.find(':');
+        const size_t b = a == std::string::npos ? a : line.find(':', a + 1);
+        if (b == std::string::npos) {
+            continue;
+        }
+        const std::string ctrl = line.substr(a + 1, b - a - 1);
+        if (line.substr(0, a) == "0" && ctrl.empty()) {
+            v2_path = line.substr(b + 1);
+        } else if (("," + ctrl + ",").find(",memory,") != std::string::npos) {
+            v1_path   = line.substr(b + 1);
+            v1_memory = true;
+        }
+    }
+    if (!v1_memory && v2_path.empty()) {
+        return -1;
+    }
+    auto read_i64 = [](const std::filesystem::path & path, int64_t & out) {
+        std::ifstream in(path);
+        std::string v;
+        if (!(in >> v) || v == "max") {
+            return false;
+        }
+        try {
+            out = std::stoll(v);
+        } catch (...) {
+            return false;
+        }
+        return true;
+    };
+    int64_t headroom = -1;
+    auto consider = [&](int64_t limit, int64_t usage) {
+        // v1 reports no limit as a value near INT64_MAX
+        if (limit <= 0 || limit >= (int64_t(1) << 60)) {
+            return;
+        }
+        const int64_t h = std::max<int64_t>(0, limit - usage);
+        headroom  = headroom  < 0 ? h     : std::min(headroom, h);
+        limit_out = limit_out < 0 ? limit : std::min(limit_out, limit);
+    };
+    // find where the hierarchy is mounted (hybrid systems mount v2 at /sys/fs/cgroup/unified) and which cgroup is its mount root (a container sees its own cgroup there)
+    std::filesystem::path base = v1_memory ? std::filesystem::path(root) / "memory" : std::filesystem::path(root);
+    std::string cg_path = v1_memory ? v1_path : v2_path;
+    std::istringstream mounts(mountinfo);
+    while (std::getline(mounts, line)) {
+        // id parent major:minor root mount_point options [optional fields] - fstype source super_options
+        std::istringstream fields(line);
+        std::string id, parent, dev, mnt_root, mnt_point, opts, field;
+        if (!(fields >> id >> parent >> dev >> mnt_root >> mnt_point >> opts)) {
+            continue;
+        }
+        while (fields >> field && field != "-") {
+        }
+        std::string fstype, source, super_opts;
+        if (!(fields >> fstype >> source >> super_opts)) {
+            continue;
+        }
+        const bool match = v1_memory ? fstype == "cgroup" && ("," + super_opts + ",").find(",memory,") != std::string::npos : fstype == "cgroup2";
+        if (!match) {
+            continue;
+        }
+        base = mnt_point;
+        if (mnt_root != "/") {
+            // the process cgroup relative to the mount root, the mount point itself when it is not below it
+            const bool below = cg_path.compare(0, mnt_root.size(), mnt_root) == 0 && (cg_path.size() == mnt_root.size() || cg_path[mnt_root.size()] == '/');
+            cg_path = below ? cg_path.substr(mnt_root.size()) : "/";
+        }
+        break;
+    }
+    // walk from the cgroup of this process up to the root of the hierarchy, a limit on any ancestor applies too
+    const std::filesystem::path rel = std::filesystem::path(cg_path).relative_path();
+    std::vector<std::filesystem::path> dirs = { base };
+    for (const auto & part : rel) {
+        dirs.push_back(dirs.back() / part);
+    }
+    for (const auto & dir : dirs) {
+        int64_t usage = 0;
+        if (v1_memory) {
+            int64_t limit = 0;
+            if (read_i64(dir / "memory.usage_in_bytes", usage) && read_i64(dir / "memory.limit_in_bytes", limit)) {
+                consider(limit, usage);
+            }
+        } else if (read_i64(dir / "memory.current", usage)) {
+            for (const char * name : { "memory.max", "memory.high" }) {
+                int64_t limit = 0;
+                if (read_i64(dir / name, limit)) {
+                    consider(limit, usage);
+                }
+            }
+        }
+    }
+    return headroom;
+}
+
+bool server_model_uses_mmap(const llama_model * model, llama_load_mode load_mode) {
+    if (!llama_supports_mmap()) {
+        return false;
+    }
+    if (load_mode == LLAMA_LOAD_MODE_MMAP) {
+        return true;
+    }
+    if (load_mode != LLAMA_LOAD_MODE_AUTO) {
+        return false;
+    }
+    // same rule as llama_model_base::load_tensors: auto turns mmap off when a device of the model has no mmap support
+    for (int i = 0; i < llama_model_n_devices(model); i++) {
+        ggml_backend_dev_props props;
+        ggml_backend_dev_get_props(llama_model_get_device(model, i), &props);
+        if (!props.caps.mmap_support) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void server_cache_ram_auto_reload(std::unique_ptr<server_prompt_cache> & cache, bool & cache_idle_slots, bool cache_idle_slots_requested, int32_t cache_ram_mib) {
+    cache.reset();
+    cache_idle_slots = cache_idle_slots_requested && cache_ram_mib != 0;
+}
+
+server_host_memory server_get_host_memory(int64_t page_cache_bytes) {
+    server_host_memory mem;
+#if defined(_WIN32)
+    MEMORYSTATUSEX status;
+    status.dwLength = sizeof(status);
+    if (GlobalMemoryStatusEx(&status)) {
+        mem.total = (int64_t) status.ullTotalPhys;
+        // ullAvailPhys counts the standby and free lists only, mapped pages in a working set (the weights after warmup) are not in it, so page_cache_bytes is not taken off again
+        (void) page_cache_bytes;
+        mem.avail = (int64_t) status.ullAvailPhys;
+    }
+#elif defined(__APPLE__) && defined(__MACH__)
+    uint64_t memsize = 0;
+    size_t   len     = sizeof(memsize);
+    if (sysctlbyname("hw.memsize", &memsize, &len, nullptr, 0) == 0) {
+        mem.total = (int64_t) memsize;
+    }
+    vm_statistics64_data_t vmstat;
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    vm_size_t page_size = 0;
+    if (host_page_size(mach_host_self(), &page_size) == KERN_SUCCESS &&
+        host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t) &vmstat, &count) == KERN_SUCCESS) {
+        // free + inactive + purgeable leaves out active pages, where the mapped weights sit after warmup, so page_cache_bytes is not taken off again
+        (void) page_cache_bytes;
+        mem.avail = (int64_t) (vmstat.free_count + vmstat.inactive_count + vmstat.purgeable_count) * (int64_t) page_size;
+    }
+#else
+    std::ifstream f("/proc/meminfo");
+    std::string key;
+    int64_t     kb = 0;
+    std::string unit;
+    while (f >> key >> kb) {
+        std::getline(f, unit);
+        if (key == "MemTotal:") {
+            mem.total = kb * 1024;
+        } else if (key == "MemAvailable:") {
+            mem.avail = std::max<int64_t>(0, kb * 1024 - page_cache_bytes);
+        }
+    }
+    auto read_text = [](const char * path) {
+        std::ifstream in(path);
+        std::stringstream text;
+        text << in.rdbuf();
+        return text.str();
+    };
+    int64_t cg_limit = -1;
+    const int64_t cg_headroom = server_cgroup_headroom(read_text("/proc/self/cgroup"), read_text("/proc/self/mountinfo"), "/sys/fs/cgroup", cg_limit);
+    if (cg_limit >= 0) {
+        mem.total = mem.total < 0 ? cg_limit : std::min(mem.total, cg_limit);
+    }
+    if (cg_headroom >= 0) {
+        mem.avail = mem.avail < 0 ? cg_headroom : std::min(mem.avail, cg_headroom);
+    }
+#endif
+    return mem;
+}
+
+int32_t server_cache_ram_auto_mib(int64_t avail_bytes, int64_t total_bytes) {
+    const int32_t cap_mib = 8192; // the --cache-ram default, auto never raises it
+    if (avail_bytes < 0 || total_bytes <= 0) {
+        return cap_mib;
+    }
+    // keep max(2 GiB, 1/8 of RAM) for the OS and other programs, then give the prompt cache a quarter of the rest: context checkpoints, speculative decoding and the HTTP layer also grow after the model loads
+    const int64_t mib     = 1024 * 1024;
+    const int64_t reserve = std::max<int64_t>(2048 * mib, total_bytes / 8);
+    const int64_t size    = std::max<int64_t>(0, avail_bytes - reserve) / 4 / mib;
+    if (size < 256) {
+        return 0; // too small to hold a useful prompt state
+    }
+    return (int32_t) std::min<int64_t>(cap_mib, size);
 }
 
 bool server_role::is_managed_by_router() {

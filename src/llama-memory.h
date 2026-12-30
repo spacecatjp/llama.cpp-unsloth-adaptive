@@ -6,6 +6,7 @@
 #include <map>
 #include <memory>
 #include <functional>
+#include <vector>
 
 struct llama_ubatch;
 
@@ -25,6 +26,39 @@ struct llama_memory_params {
     llama_context_type ctx_type;
 
     llama_memory_t mem_other;
+
+    // only simulate the memory allocations
+    bool no_alloc;
+
+    // KV lending: the SWA cache is not allocated, the one of the memory that this one replaces moves over
+    bool swa_moves = false;
+};
+
+// the tensor contexts and backend buffers of a memory instance
+// with no_alloc, dummy buffers are attached instead of allocating the tensor data, so the memory use can still be measured
+struct llama_memory_bufs {
+    explicit llama_memory_bufs(bool no_alloc) : no_alloc(no_alloc) {}
+
+    // allocate the tensors of ctx on buft, or attach a dummy buffer if no_alloc is set
+    // returns the buffer, for logging
+    ggml_backend_buffer_t emplace(ggml_context_ptr ctx, ggml_backend_buffer_type_t buft, const char * name);
+
+    // the memory used by the tensors: the buffer sizes, or the simulated sizes if no_alloc is set
+    std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
+
+    // allocate a single ctx buffer - for the memory instances that keep their own buffer layout
+    static ggml_backend_buffer_ptr alloc_buf(ggml_context * ctx, ggml_backend_buffer_type_t buft, bool no_alloc, const char * name);
+
+    bool empty() const { return bufs.empty(); }
+
+    auto begin()       { return bufs.begin(); }
+    auto end()         { return bufs.end();   }
+    auto begin() const { return bufs.begin(); }
+    auto end()   const { return bufs.end();   }
+
+    std::vector<std::pair<ggml_context_ptr, ggml_backend_buffer_ptr>> bufs;
+
+    const bool no_alloc;
 };
 
 enum llama_memory_status {
@@ -101,6 +135,16 @@ struct llama_memory_i {
     // getters
     virtual bool get_can_shift() const = 0;
 
+    // [TAG_PREEMPT] True when the sequences draw on one pool of cells, so one sequence's growth takes room from the others. Not pure virtual, so other modules inherit true.
+    virtual bool shares_cells() const { return true; }
+
+    // [TAG_PREEMPT] Cells held by at least one sequence, read from the cells: a shared cell counts once. With n_reclaimable, also
+    // the cells every one of whose sequences is in seq_free. -1 when this memory cannot tell. Not pure virtual, so other modules inherit -1.
+    virtual int32_t n_cells_used(const llama_seq_id * seq_free, size_t n_seq_free, int32_t * n_reclaimable) const {
+        (void) seq_free; (void) n_seq_free; (void) n_reclaimable;
+        return -1;
+    }
+
     //
     // ops
     //
@@ -111,13 +155,39 @@ struct llama_memory_i {
     virtual bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) = 0;
     virtual void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) = 0;
     virtual void seq_keep(llama_seq_id seq_id) = 0;
+
+    // see llama_memory_seq_keep_batch()
+    virtual bool can_keep_batch() const { return false; }
+    virtual bool seq_keep_batch(llama_seq_id /*seq_id*/, const int32_t * /*idxs*/, int32_t /*n_idxs*/) { return false; }
+
     virtual void seq_add (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, llama_pos shift) = 0;
     virtual void seq_div (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, int d) = 0;
 
     virtual llama_pos seq_pos_min(llama_seq_id seq_id) const = 0;
     virtual llama_pos seq_pos_max(llama_seq_id seq_id) const = 0;
 
+    // see llama_memory_seq_window_start(); not pure virtual, so modules without a KV window inherit p_end
+    // see llama_memory_window_stats()
+    virtual bool window_stats(llama_memory_window_info & info) const {
+        (void) info;
+        return false;
+    }
+
+    // see llama_memory_window_seqs()
+    virtual uint32_t window_seqs(uint32_t n_want) {
+        (void) n_want;
+        return 0;
+    }
+
+    virtual llama_pos seq_window_start(llama_seq_id seq_id, llama_pos p_end) const {
+        (void) seq_id;
+        return p_end;
+    }
+
     virtual std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const = 0;
+
+    // number of layers whose K/V are in the --kv-offload-dir file
+    virtual uint32_t n_layers_in_file() const { return 0; }
 
     //
     // state write/read

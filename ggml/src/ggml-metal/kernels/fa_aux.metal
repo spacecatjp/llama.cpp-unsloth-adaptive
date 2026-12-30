@@ -48,17 +48,160 @@ template [[host_name("kernel_flash_attn_ext_kv_q5_0_f16")]] kernel kernel_flash_
 template [[host_name("kernel_flash_attn_ext_kv_q5_1_f16")]] kernel kernel_flash_attn_ext_kv_f16_t kernel_flash_attn_ext_kv_f16<block_q5_1, 32, dequantize_q5_1>;
 template [[host_name("kernel_flash_attn_ext_kv_q8_0_f16")]] kernel kernel_flash_attn_ext_kv_f16_t kernel_flash_attn_ext_kv_f16<block_q8_0, 32, dequantize_q8_0>;
 
+// gather the K/V cache rows referenced by the kv_rows lists into contiguous buffers
+// - one threadgroup per (row, stream); the attention is then run as a standard dense op over the
+//   gathered rows, which avoids the per-tile K/V gather in the main kernels
+// - negative rows are padding: filled with zeros, their mask entries are -INF so they contribute nothing
+// - T is the K/V cache type, or F16 for the dequantized scratch
+template <typename T>
+kernel void kernel_flash_attn_ext_rows(
+        constant ggml_metal_kargs_flash_attn_ext_rows & args,
+        device const char * k_src,
+        device const char * v_src,
+        device const int  * rows,
+        device       char * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort  tiitg[[thread_index_in_threadgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    using T4 = typename value_type_4<T>::type;
+
+    const int64_t i1 = tgpig[0]; // row index
+    const int64_t i3 = tgpig[1]; // stream
+
+    const int64_t row = rows[i1 + i3*args.ne11];
+
+    // gathered layout: [DK, n_rows, n_head_kv, n_streams] and [DV, n_rows, n_head_kv, n_streams]
+    device T4 * k_dst = (device T4 *) (dst + i3*args.ne_12_2*args.ne11*args.ne10*sizeof(T));
+    device T4 * v_dst = (device T4 *) (dst + args.v_off + i3*args.ne_12_2*args.ne11*args.ne20*sizeof(T));
+
+    // note: the K/V cache is shared by all streams (ne13 = ne23 = 1), the row list selects the rows
+    // each thread copies up to 4 T4 values (32 bytes) to keep the memory transactions large
+
+    // K: all heads of this row
+    {
+        const int64_t per_head = args.ne10/4;
+
+        for (int64_t i2 = 0; i2 < args.ne_12_2; ++i2) {
+            for (int64_t i0 = 4*tiitg; i0 < per_head; i0 += 4*ntg.x) {
+                const int n = (int) min((int64_t) 4, per_head - i0);
+
+                device T4 * dst4 = k_dst + (i2*args.ne11 + i1)*per_head + i0;
+
+                if (row >= 0) {
+                    device const T4 * src4 = (device const T4 *) (k_src + row*args.nb11 + i2*args.nb12) + i0;
+                    for (int j = 0; j < n; ++j) {
+                        dst4[j] = src4[j];
+                    }
+                } else {
+                    for (int j = 0; j < n; ++j) {
+                        dst4[j] = (T4) ((float4) 0.0f);
+                    }
+                }
+            }
+        }
+    }
+
+    // V: all heads of this row
+    {
+        const int64_t per_head = args.ne20/4;
+
+        for (int64_t i2 = 0; i2 < args.ne_12_2; ++i2) {
+            for (int64_t i0 = 4*tiitg; i0 < per_head; i0 += 4*ntg.x) {
+                const int n = (int) min((int64_t) 4, per_head - i0);
+
+                device T4 * dst4 = v_dst + (i2*args.ne11 + i1)*per_head + i0;
+
+                if (row >= 0) {
+                    device const T4 * src4 = (device const T4 *) (v_src + row*args.nb21 + i2*args.nb22) + i0;
+                    for (int j = 0; j < n; ++j) {
+                        dst4[j] = src4[j];
+                    }
+                } else {
+                    for (int j = 0; j < n; ++j) {
+                        dst4[j] = (T4) ((float4) 0.0f);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// for the folded matrix kernels: one threadgroup per (chunk, stream). a chunk that is one run of cache rows is read from
+// the cache, only its first row is noted here, else its rows are gathered. negative rows are padding, their mask entries
+// are -INF, so a run may end with them as long as it stays inside the cache
+kernel void kernel_flash_attn_ext_rows_chunk(
+        constant ggml_metal_kargs_flash_attn_ext_rows_chunk & args,
+        device const char * k_src,
+        device const char * v_src,
+        device const int  * rows,
+        device       char * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort  tiisg[[thread_index_in_simdgroup]]) {
+    const int C = OP_FLASH_ATTN_EXT_NCPSG;
+
+    const int64_t ic0 = tgpig[0];
+    const int64_t il0 = tgpig[1]*(int64_t) args.ne11 + ic0*C; // place in the lists
+
+    const int first = rows[il0];
+
+    bool run = first >= 0 && first + C <= args.ne11_kv;
+
+    for (short i = tiisg; i < C; i += N_SIMDWIDTH) {
+        const int row = rows[il0 + i];
+
+        run = run && (row < 0 || row == first + i);
+    }
+
+    run = simd_all(run);
+
+    if (tiisg == 0) {
+        ((device int *) dst)[tgpig[1]*(args.ne11/C) + ic0] = run ? first : -1;
+    }
+
+    if (run) {
+        return;
+    }
+
+    for (short i = tiisg; i < C; i += N_SIMDWIDTH) {
+        const int64_t row = rows[il0 + i];
+
+        device       uint2 * k_dst = (device       uint2 *) (dst + args.k_off + (il0 + i)*args.nb11);
+        device       uint2 * v_dst = (device       uint2 *) (dst + args.v_off + (il0 + i)*args.nb21);
+        device const uint2 * k_row = (device const uint2 *) (k_src + max(row, (int64_t) 0)*args.nb11);
+        device const uint2 * v_row = (device const uint2 *) (v_src + max(row, (int64_t) 0)*args.nb21);
+
+        for (int j = 0; j < (int) (args.nb11/sizeof(uint2)); ++j) {
+            k_dst[j] = row < 0 ? uint2(0) : k_row[j];
+        }
+
+        for (int j = 0; j < (int) (args.nb21/sizeof(uint2)); ++j) {
+            v_dst[j] = row < 0 ? uint2(0) : v_row[j];
+        }
+    }
+}
+
+typedef decltype(kernel_flash_attn_ext_rows<half>) kernel_flash_attn_ext_rows_t;
+
+template [[host_name("kernel_flash_attn_ext_rows_f16")]]  kernel kernel_flash_attn_ext_rows_t kernel_flash_attn_ext_rows<half>;
+#if defined(GGML_METAL_HAS_BF16)
+template [[host_name("kernel_flash_attn_ext_rows_bf16")]] kernel kernel_flash_attn_ext_rows_t kernel_flash_attn_ext_rows<bfloat>;
+#endif
+template [[host_name("kernel_flash_attn_ext_rows_f8_e4m3")]] kernel kernel_flash_attn_ext_rows_t kernel_flash_attn_ext_rows<uint8_t>;
+
 constant bool FC_flash_attn_ext_pad_has_mask [[function_constant(FC_FLASH_ATTN_EXT_PAD + 0)]];
+constant bool FC_flash_attn_ext_pad_has_rows [[function_constant(FC_FLASH_ATTN_EXT_PAD + 1)]];
 
 constant int32_t FC_flash_attn_ext_pad_ncpsg [[function_constant(FC_FLASH_ATTN_EXT_PAD + 25)]];
 
 // pad the last chunk of C elements of k and v into a an extra pad buffer
+// - with kv_rows, the rows of the last chunk are gathered through the row list (the K/V cache is shared by all streams)
 kernel void kernel_flash_attn_ext_pad(
         constant ggml_metal_kargs_flash_attn_ext_pad & args,
         device const char * k,
         device const char * v,
         device const char * mask,
         device       char * dst,
+        device const int  * rows,
         uint3   tgpig[[threadgroup_position_in_grid]],
         ushort  tiitg[[thread_index_in_threadgroup]],
         ushort3   ntg[[threads_per_threadgroup]]) {
@@ -76,25 +219,40 @@ kernel void kernel_flash_attn_ext_pad(
     const int32_t i3 = tgpig[2];
 
     if (i2 < args.ne_12_2 && i3 < args.ne_12_3) {
-        device const char * k_src = k + args.nb11*(ic0 + i1) + args.nb12*i2 + args.nb13*i3;
-        device const char * v_src = v + args.nb21*(ic0 + i1) + args.nb22*i2 + args.nb23*i3;
-
         device char * k_dst = k_pad + args.nb11*i1 + args.nb11*C*i2 + args.nb11*C*args.ne_12_2*i3;
         device char * v_dst = v_pad + args.nb21*i1 + args.nb21*C*i2 + args.nb21*C*args.ne_12_2*i3;
 
-        if (i1 >= icp) {
+        // the row list of this stream selects the K/V cache rows of the last chunk
+        // note: the cache rows can span all K/V heads, so only the per-head bytes are copied
+        const int64_t ic  = ic0 + i1;
+        const int64_t row = FC_flash_attn_ext_pad_has_rows && ic < args.ne11 ? rows[ic + (int64_t) i3*args.ne11] : -1;
+
+        const bool pad = FC_flash_attn_ext_pad_has_rows ? row < 0 : i1 >= icp;
+
+        // copy only ne10/ne20 elements: nb11/nb21 can span all KV heads also without kv_rows (interleaved cache)
+        const uint64_t nb_k = args.nbk_row;
+        const uint64_t nb_v = args.nbv_row;
+
+        if (pad) {
             // here it is not important the exact value that will be used as we rely on masking out the scores in the attention
-            for (uint64_t i = tiitg; i < args.nb11; i += ntg.x) {
+            for (uint64_t i = tiitg; i < nb_k; i += ntg.x) {
                 k_dst[i] = 0;
             }
-            for (uint64_t i = tiitg; i < args.nb21; i += ntg.x) {
+            for (uint64_t i = tiitg; i < nb_v; i += ntg.x) {
                 v_dst[i] = 0;
             }
         } else {
-            for (uint64_t i = tiitg; i < args.nb11; i += ntg.x) {
+            device const char * k_src = FC_flash_attn_ext_pad_has_rows
+                ? k + (int64_t) row*args.nb11 + args.nb12*i2
+                : k + args.nb11*(ic0 + i1) + args.nb12*i2 + args.nb13*i3;
+            device const char * v_src = FC_flash_attn_ext_pad_has_rows
+                ? v + (int64_t) row*args.nb21 + args.nb22*i2
+                : v + args.nb21*(ic0 + i1) + args.nb22*i2 + args.nb23*i3;
+
+            for (uint64_t i = tiitg; i < nb_k; i += ntg.x) {
                 k_dst[i] = k_src[i];
             }
-            for (uint64_t i = tiitg; i < args.nb21; i += ntg.x) {
+            for (uint64_t i = tiitg; i < nb_v; i += ntg.x) {
                 v_dst[i] = v_src[i];
             }
         }
@@ -120,6 +278,7 @@ kernel void kernel_flash_attn_ext_pad(
 
 constant int32_t FC_flash_attn_ext_blk_nqptg [[function_constant(FC_FLASH_ATTN_EXT_BLK + 24)]];
 constant int32_t FC_flash_attn_ext_blk_ncpsg [[function_constant(FC_FLASH_ATTN_EXT_BLK + 25)]];
+constant bool    FC_flash_attn_ext_blk_part  [[function_constant(FC_FLASH_ATTN_EXT_BLK + 26)]]; // a tile can have more rows than the mask: these do not count
 
 // scan the blocks of the mask that are not masked
 // 0 -     masked (i.e. full of -INF, skip)
@@ -142,7 +301,7 @@ kernel void kernel_flash_attn_ext_blk(
     const int32_t i1 = tgpig[1];
     const int32_t i0 = tgpig[0];
 
-    char res = i0*C + C > args.ne30 || i1*Q + Q > args.ne31 ? 1 : 0;
+    char res = i0*C + C > args.ne30 || (!FC_flash_attn_ext_blk_part && i1*Q + Q > args.ne31) ? 1 : 0;
 
     device const half * mask_src = (device const half *) (mask + (i1*Q)*args.nb31 + i2*args.nb32 + i3*args.nb33) + i0*C + tiisg;
 
@@ -152,6 +311,10 @@ kernel void kernel_flash_attn_ext_blk(
         half mmax = -MAXHALF;
 
         FOR_UNROLL (short j = 0; j < Q; ++j) {
+            if (FC_flash_attn_ext_blk_part && i1*Q + j >= args.ne31) {
+                break;
+            }
+
             FOR_UNROLL (short ii = 0; ii < C/NW; ++ii) {
                 mmin = min(mmin, mask_src[ii*NW]);
                 mmax = max(mmax, mask_src[ii*NW]);
@@ -303,8 +466,11 @@ kernel void kernel_flash_attn_ext_vec_reduce(
 
     device const float  * ss    = (device const float  *) htmp + (uint64_t)args.nrows*DV*NWG;
 
-    float S = ss[rid*(2*NWG) + 2*iwg + 0];
-    float M = ss[rid*(2*NWG) + 2*iwg + 1];
+    // fewer workgroups than lanes: the other lanes add nothing
+    const bool has_wg = NWG == 32 || iwg < NWG;
+
+    float S = has_wg ? ss[rid*(2*NWG) + 2*iwg + 0] : 0.0f;
+    float M = has_wg ? ss[rid*(2*NWG) + 2*iwg + 1] : -FLT_MAX/2;
 
     const float m  = simd_max(M);
     const float ms = exp(M - m);
@@ -318,7 +484,7 @@ kernel void kernel_flash_attn_ext_vec_reduce(
     device       float4 * dst4  = (device       float4 *) dst  + rid*DV4;
 
     for (short i = sgitg; i < DV4; i += NWG) {
-        const float4 v = simd_sum(htmp4[i*NWG + iwg]*ms);
+        const float4 v = simd_sum(has_wg ? htmp4[i*NWG + iwg]*ms : float4(0.0f));
 
         if (iwg == 0) {
             dst4[i] = v*S;
@@ -330,6 +496,8 @@ kernel void kernel_flash_attn_ext_vec_reduce(
 }
 
 constant short FC_lightning_indexer_nh [[function_constant(FC_LIGHTNING_INDEXER + 0)]];
+constant bool  FC_lightning_indexer_w_const [[function_constant(FC_LIGHTNING_INDEXER + 1)]]; // head weights = args.w_val
+constant bool  FC_lightning_indexer_gather  [[function_constant(FC_LIGHTNING_INDEXER + 2)]]; // key i is the k row kcells[i]
 
 template<
     typename kd4x4_t,
@@ -342,6 +510,7 @@ kernel void kernel_lightning_indexer(
         device const char * w,
         device const char * m,
         device       char * dst,
+        device const int32_t * kcells,
         uint3  tgpig[[threadgroup_position_in_grid]],
         ushort tiitg[[thread_index_in_threadgroup]],
         ushort tiisg[[thread_index_in_simdgroup]],
@@ -374,7 +543,9 @@ kernel void kernel_lightning_indexer(
         half4x4 tmp;
 
         if (i_kv_0 + ik < args.n_kv) {
-            device const kd4x4_t * kr = (device const kd4x4_t *) (k + (i_kv_0 + ik)*args.nbk2 + i_stream*args.nbk3);
+            const int64_t ir = FC_lightning_indexer_gather ? (int64_t) kcells[i_kv_0 + ik] : (int64_t) (i_kv_0 + ik);
+
+            device const kd4x4_t * kr = (device const kd4x4_t *) (k + ir*args.nbk2 + i_stream*args.nbk3);
 
             deq_k(kr + i16/nl_k, i16%nl_k, tmp);
         } else {
@@ -428,7 +599,7 @@ kernel void kernel_lightning_indexer(
             }
 
             if (tiitg < NHPTG) {
-                sw[tiitg] = i_head + tiitg < NH ? ((device const float *) pw)[i_head + tiitg] : 0.0f;
+                sw[tiitg] = i_head + tiitg < NH ? (FC_lightning_indexer_w_const ? args.w_val : ((device const float *) pw)[i_head + tiitg]) : 0.0f;
             }
 
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -483,3 +654,4 @@ template [[host_name("kernel_lightning_indexer_q4_1")]] kernel kernel_lightning_
 template [[host_name("kernel_lightning_indexer_q5_0")]] kernel kernel_lightning_indexer_t kernel_lightning_indexer<block_q5_0, 2, dequantize_q5_0>;
 template [[host_name("kernel_lightning_indexer_q5_1")]] kernel kernel_lightning_indexer_t kernel_lightning_indexer<block_q5_1, 2, dequantize_q5_1>;
 template [[host_name("kernel_lightning_indexer_q8_0")]] kernel kernel_lightning_indexer_t kernel_lightning_indexer<block_q8_0, 2, dequantize_q8_0>;
+template [[host_name("kernel_lightning_indexer_f8_e4m3")]] kernel kernel_lightning_indexer_t kernel_lightning_indexer<block_f8_e4m3, 2, dequantize_f8_e4m3>;

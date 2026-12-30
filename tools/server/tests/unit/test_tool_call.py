@@ -11,6 +11,8 @@ from utils import *
 from enum import Enum
 from typing import TypedDict
 
+pytestmark = pytest.mark.reuse_server
+
 server: ServerProcess
 
 TIMEOUT_START_SLOW = 15 * 60 # this is needed for real model tests
@@ -125,27 +127,14 @@ def do_test_completion_with_required_tool_tiny(server: ServerProcess, tool: dict
             actual_arguments = json.loads(actual_arguments)
         assert argument_key in actual_arguments, f"tool arguments: {actual_arguments}, expected: {argument_key}"
 
-# PR #22654: commented out since we're now allowing content before tool calls in tool_call: required, so we can't force this
-# in the tiny model just by using the grammar
-#
-# @pytest.mark.parametrize("stream", [CompletionMode.NORMAL, CompletionMode.STREAMED])
-# @pytest.mark.parametrize("template_name,tool,argument_key", [
-#     ("Qwen3-Coder",                                   TEST_TOOL,            "success"),
-#     ("Qwen3-Coder",                                   TEST_TOOL,            "success"),
-#     ("meta-llama-Llama-3.3-70B-Instruct",             TEST_TOOL,            "success"),
-#     ("meta-llama-Llama-3.3-70B-Instruct",             TEST_TOOL,            "success"),
-#     ("meta-llama-Llama-3.3-70B-Instruct",             PYTHON_TOOL,          "code"),
-#     ("meta-llama-Llama-3.3-70B-Instruct",             PYTHON_TOOL,          "code"),
-# ])
-# def test_completion_with_required_tool_tiny_fast(template_name: str, tool: dict, argument_key: str | None, stream: CompletionMode):
-#     global server
-#     n_predict = 1024
-#     # server = ServerPreset.stories15m_moe()
-#     server.jinja = True
-#     server.n_predict = n_predict
-#     server.chat_template_file = f'../../../models/templates/{template_name}.jinja'
-#     server.start()
-#     do_test_completion_with_required_tool_tiny(server, tool, argument_key, n_predict, stream=stream == CompletionMode.STREAMED, temperature=0.0, top_k=1, top_p=1.0)
+# the grammar of tool_choice: required allows content before the call, so this needs a model trained on tool calls like small-test
+@pytest.mark.parametrize("stream", [CompletionMode.NORMAL, CompletionMode.STREAMED])
+@pytest.mark.parametrize("tool,argument_key", [(TEST_TOOL, "success"), (PYTHON_TOOL, "code")])
+def test_completion_with_required_tool_fast(tool: dict, argument_key: str, stream: CompletionMode):
+    global server
+    server = ServerPreset.small_test()
+    server.start()
+    do_test_completion_with_required_tool_tiny(server, tool, argument_key, 256, stream=stream == CompletionMode.STREAMED, temperature=0.0, top_k=1, top_p=1.0)
 
 # @pytest.mark.slow
 # @pytest.mark.parametrize("stream", [CompletionMode.NORMAL, CompletionMode.STREAMED])
@@ -189,6 +178,41 @@ def do_test_completion_with_required_tool_tiny(server: ServerProcess, tool: dict
 #     server.chat_template_file = f'../../../models/templates/{template_name}.jinja'
 #     server.start(timeout_seconds=TIMEOUT_START_SLOW)
 #     do_test_completion_with_required_tool_tiny(server, tool, argument_key, n_predict, stream=stream == CompletionMode.STREAMED)
+
+
+@pytest.mark.parametrize("tools", [None, [TEST_TOOL]])
+def test_gemma4_unnamed_channel(tools: list[dict] | None, tmp_path):
+    # Gemma 4 can open a thinking channel and close it without a name, the answer behind it must not get lost.
+    # The template writes the two tokens here, so the reply starts with them whatever the model does
+    global server
+    template = Path("../../../models/templates/google-gemma-4-31B-it.jinja").read_text(encoding="utf-8")
+    template += "{%- if add_generation_prompt -%}{{- '<|channel><channel|>' -}}{%- endif -%}\n"
+    path_template = tmp_path / "gemma4-unnamed-channel.jinja"
+    path_template.write_text(template, encoding="utf-8")
+    server.jinja = True
+    server.chat_template_file = str(path_template)
+    server.start()
+
+    data = {
+        "max_tokens": 32,
+        "temperature": 0.0,
+        "messages": [{"role": "user", "content": "say hello world"}],
+        "chat_template_kwargs": {"enable_thinking": True},
+        **({"tools": tools} if tools else {}),
+    }
+    res = server.make_request("POST", "/v1/chat/completions", data=data)
+    assert res.status_code == 200, res.body
+    message = res.body["choices"][0]["message"]
+    assert message["content"]
+    assert not message.get("reasoning_content")
+
+    # the stream sends the same text, and not only at the end
+    chunks = list(server.make_stream_request("POST", "/v1/chat/completions", data={**data, "stream": True}))
+    assert not [c for c in chunks if "error" in c]
+    parts = [c["choices"][0]["delta"].get("content") for c in chunks if c.get("choices")]
+    parts = [p for p in parts if p]
+    assert len(parts) > 1
+    assert "".join(parts) == message["content"]
 
 
 @pytest.mark.slow
@@ -318,6 +342,43 @@ def test_completion_without_tool_call_fast(template_name: str, n_predict: int, t
     do_test_completion_without_tool_call(server, n_predict, tools, tool_choice, stream=stream == CompletionMode.STREAMED)
 
 
+@pytest.mark.parametrize("tools", [None, [TEST_TOOL]])
+@pytest.mark.parametrize("opening", ["<|channel><channel|>", "<|channel> ability:"])
+def test_gemma4_channel_without_thought(opening: str, tools: list[dict] | None, tmp_path):
+    # Gemma 4 can open a channel that is no thought: closed without a name, or followed by plain text. The answer must not get lost.
+    # The template writes the opening here, so the reply starts with it whatever the model does
+    global server
+    template = Path("../../../models/templates/google-gemma-4-31B-it.jinja").read_text(encoding="utf-8")
+    template += "{%- if add_generation_prompt -%}{{- '" + opening + "' -}}{%- endif -%}\n"
+    path_template = tmp_path / "gemma4-channel.jinja"
+    path_template.write_text(template, encoding="utf-8")
+    server.jinja = True
+    server.chat_template_file = str(path_template)
+    server.start()
+
+    data = {
+        "max_tokens": 32,
+        "temperature": 0.0,
+        "messages": [{"role": "user", "content": "say hello world"}],
+        "chat_template_kwargs": {"enable_thinking": True},
+        **({"tools": tools} if tools else {}),
+    }
+    res = server.make_request("POST", "/v1/chat/completions", data=data)
+    assert res.status_code == 200, res.body
+    message = res.body["choices"][0]["message"]
+    assert message["content"]
+    assert "channel" not in message["content"]
+    assert not message.get("reasoning_content")
+
+    # the stream sends the same text, and not only at the end
+    chunks = list(server.make_stream_request("POST", "/v1/chat/completions", data={**data, "stream": True}))
+    assert not [c for c in chunks if "error" in c]
+    parts = [c["choices"][0]["delta"].get("content") for c in chunks if c.get("choices")]
+    parts = [p for p in parts if p]
+    assert len(parts) > 1
+    assert "".join(parts) == message["content"]
+
+
 @pytest.mark.slow
 @pytest.mark.parametrize("stream", [CompletionMode.NORMAL, CompletionMode.STREAMED])
 @pytest.mark.parametrize("template_name,n_predict,tools,tool_choice", [
@@ -423,6 +484,14 @@ def do_test_weather(server: ServerProcess, **kwargs):
     assert re.match('^Istanbul(( |, ?)(TR|Turkey|Türkiye))?$', location), f'Expected Istanbul for location, got {location}'
 
 
+@pytest.mark.parametrize("stream", [CompletionMode.NORMAL, CompletionMode.STREAMED])
+def test_weather_fast(stream: CompletionMode):
+    global server
+    server = ServerPreset.small_test()
+    server.start()
+    do_test_weather(server, stream=stream == CompletionMode.STREAMED, max_tokens=256, temperature=0.0, top_k=1, top_p=1.0)
+
+
 @pytest.mark.slow
 @pytest.mark.parametrize("stream", [CompletionMode.NORMAL, CompletionMode.STREAMED])
 @pytest.mark.parametrize("result_override,n_predict,hf_repo,template_override", [
@@ -517,6 +586,14 @@ def do_test_calc_result(server: ServerProcess, result_override: str | None, n_pr
     else:
         assert re.match('^[\\s\\S]*?((That\'s|\\bis) (approximately )?)?\\b0\\.(5\\b|56\\b|556)', content), \
             f'Expected something like "The y coordinate is 0.56.", got {content}'
+
+
+@pytest.mark.parametrize("stream", [CompletionMode.NORMAL, CompletionMode.STREAMED])
+def test_calc_result_fast(stream: CompletionMode):
+    global server
+    server = ServerPreset.small_test()
+    server.start()
+    do_test_calc_result(server, None, 256, stream=stream == CompletionMode.STREAMED, temperature=0.0, top_k=1, top_p=1.0)
 
 
 @pytest.mark.slow
@@ -642,3 +719,62 @@ def do_test_hello_world(server: ServerProcess, **kwargs):
     code = actual_arguments["code"]
     assert isinstance(code, str), f"Expected code to be a string, got {type(code)}: {json.dumps(code)}"
     assert re.match(r'''print\(("[Hh]ello,? [Ww]orld!?"|'[Hh]ello,? [Ww]orld!?')\)''', re.sub(r'#.*\n?', '', code)), f'Expected hello world, got {code}'
+
+
+@pytest.mark.parametrize("stream", [CompletionMode.NORMAL, CompletionMode.STREAMED])
+def test_hello_world_fast(stream: CompletionMode):
+    global server
+    server = ServerPreset.small_test()
+    server.start()
+    do_test_hello_world(server, stream=stream == CompletionMode.STREAMED, max_tokens=256, temperature=0.0, top_k=1, top_p=1.0)
+
+
+SEARCH_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "tool_search",
+        "description": "Search for available tools by keyword",
+        "parameters": {"type": "object", "properties": {"query": {"type": "string"}}},
+    },
+}
+PURCHASE_FUNCTION = {
+    "name": "markItemPurchased",
+    "description": "Mark an item as purchased",
+    "parameters": {"type": "object", "properties": {"id": {"type": "string"}, "qty": {"type": "integer"}}},
+}
+
+PURCHASE_TOOL = {"type": "function", "function": PURCHASE_FUNCTION}
+
+
+def count_deferred_tokens(tools, tool_content):
+    res = server.make_request("POST", "/chat/completions/input_tokens", data={
+        "tools": tools,
+        "messages": [
+            {"role": "user", "content": "Mark item abc as purchased"},
+            {"role": "assistant", "content": None, "tool_calls": [
+                {"id": "call_1", "type": "function",
+                 "function": {"name": "tool_search", "arguments": "{\"query\": \"purchase\"}"}},
+            ]},
+            {"role": "tool", "tool_call_id": "call_1", "content": tool_content},
+        ],
+    })
+    assert res.status_code == 200, res.body
+    return res.body["input_tokens"]
+
+
+def test_deferred_tool_reference():
+    """A defer_loading tool is withheld from the system prompt, a tool_reference reveals its definition"""
+    server.jinja = True
+    server.chat_template_file = '../../../models/templates/LFM3.jinja'
+    server.start()
+
+    deferred = {"type": "function", "function": {**PURCHASE_FUNCTION, "defer_loading": True}}
+    tools = [SEARCH_TOOL, deferred]
+
+    # withheld from the system prompt
+    assert count_deferred_tokens(tools, "none") == count_deferred_tokens([SEARCH_TOOL], "none")
+
+    # the reference renders like the definition sent inline
+    by_reference = count_deferred_tokens(tools, [{"type": "tool_reference", "name": "markItemPurchased"}])
+    inline = count_deferred_tokens(tools, "<additional_tools>\n" + json.dumps(PURCHASE_FUNCTION) + "\n</additional_tools>")
+    assert by_reference == inline

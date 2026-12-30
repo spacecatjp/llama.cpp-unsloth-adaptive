@@ -5,9 +5,22 @@
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <unordered_set>
 #include <utility>
 #include <vector>
+
+namespace {
+struct depth_guard {
+    int & depth;
+    depth_guard(int & depth) : depth(depth) {
+        if (++depth > COMMON_RECURSIVE_LIMIT) {
+            throw std::invalid_argument("JSON schema is nested more than " + std::to_string(COMMON_RECURSIVE_LIMIT) + " levels deep");
+        }
+    }
+    ~depth_guard() { depth--; }
+};
+} // namespace
 
 class common_chat_schema_builder {
     const common_json &      root_;
@@ -125,7 +138,15 @@ class common_chat_schema_builder {
         auto node = std::make_unique<T>();
         size_t i = 0;
         for (const auto & alt : alts) {
+            if (alt == false && std::is_same<T, common_chat_schema_any_of>::value) {
+                // a false alternative matches nothing, so it adds nothing to the union
+                i++;
+                continue;
+            }
             node->children.push_back(build_node(alt, path + "/" + std::to_string(i++)));
+        }
+        if (node->children.empty()) {
+            fail(path, "false schema is not supported");
         }
         return node;
     }
@@ -147,7 +168,15 @@ class common_chat_schema_builder {
             if (!properties.is_object()) {
                 fail(path, "properties must be an object");
             }
+            const bool open = schema.contains("additionalProperties") && schema.at("additionalProperties") != false;
             for (const auto & [name, prop] : properties.items()) {
+                if (prop == false) {
+                    // a false property must be absent: left out, unless it is required or extra keys could still name it
+                    if (open || required.count(name) > 0) {
+                        fail(path + "/properties/" + name, "false schema is not supported");
+                    }
+                    continue;
+                }
                 node->properties.push_back({name, build_node(prop, path + "/properties/" + name), required.count(name) > 0});
             }
         }
@@ -173,6 +202,24 @@ class common_chat_schema_builder {
 
     common_chat_schema_ptr build_array(const common_json & schema, const std::string & path) {
         auto node = std::make_unique<common_chat_schema_array>();
+        if (schema.contains("items") && schema.at("items") == false) {
+            // "items": false allows no items past "prefixItems": emit the longest prefix maxItems permits
+            const int min_items = get_count(schema, "minItems", path, 0);
+            const int max_items = get_count(schema, "maxItems", path, -1);
+            auto tuple = std::make_unique<common_chat_schema_tuple>();
+            if (schema.contains("prefixItems") && schema.at("prefixItems").is_array()) {
+                for (const auto & item : schema.at("prefixItems")) {
+                    if (max_items >= 0 && tuple->items.size() >= (size_t) max_items) {
+                        break;
+                    }
+                    tuple->items.push_back(build_node(item, path + "/prefixItems/" + std::to_string(tuple->items.size())));
+                }
+            }
+            if (tuple->items.size() < (size_t) min_items) {
+                fail(path, "minItems is more than \"items\": false allows");
+            }
+            return tuple;
+        }
         if (schema.contains("items") || schema.contains("prefixItems")) {
             // "items" wins when both are present; as in the converter, a schema instead of an array is the item schema
             const std::string key = schema.contains("items") ? "items" : "prefixItems";
@@ -224,28 +271,27 @@ class common_chat_schema_builder {
         return node;
     }
 
-    // the builder and the code that walks the built schema recurse once per level, a deeper schema overflows the stack
-    static constexpr int max_depth = 128;
-    int                  depth_    = 0;
+    int depth_ = 0;
 
     common_chat_schema_ptr build_node(const common_json & schema, const std::string & path) {
-        if (depth_ >= max_depth) {
-            throw std::invalid_argument("JSON schema is nested more than " + std::to_string(max_depth) + " levels deep");
-        }
-        depth_++;
-        auto node = build_node_impl(schema, path);
-        depth_--;
-        return node;
+        depth_guard guard(depth_);
+        return build_node_impl(schema, path);
     }
 
     common_chat_schema_ptr build_node_impl(const common_json & schema, const std::string & path) {
+        if (schema.is_boolean()) {
+            if (schema.get<bool>()) {
+                return std::make_unique<common_chat_schema_any>(); // true matches any value, like {}
+            }
+            fail(path, "false schema is not supported"); // false matches nothing, the grammar cannot express it
+        }
         if (!schema.is_object()) {
             fail(path, "schema must be an object");
         }
         if (schema.contains("$ref")) {
             return build_ref(schema.at("$ref"), path);
         }
-        if (schema.contains("oneOf") || schema.contains("anyOf")) {
+        if ((schema.contains("oneOf") || schema.contains("anyOf")) && !schema.contains("properties")) {
             const std::string key = schema.contains("oneOf") ? "oneOf" : "anyOf";
             return build_alternatives<common_chat_schema_any_of>(schema.at(key), path + "/" + key);
         }
@@ -379,7 +425,9 @@ static common_chat_schema::value_type json_type(const common_json & value) {
     return common_chat_schema::TYPE_OBJECT;
 }
 
-static common_chat_schema::type_set value_types_impl(const common_chat_schema & s, std::unordered_set<const common_chat_schema *> & visited) {
+// depth counts the $ref, anyOf and allOf hops, a $ref chain is not bounded by the builder
+static common_chat_schema::type_set value_types_impl(const common_chat_schema & s, std::unordered_set<const common_chat_schema *> & visited, int & depth) {
+    depth_guard guard(depth);
     switch (s.kind()) {
         case common_chat_schema::KIND_ANY:
             return common_chat_schema::type_set::all();
@@ -413,21 +461,21 @@ static common_chat_schema::type_set value_types_impl(const common_chat_schema & 
                 // a cycle contributes no type, to be safe
                 return {};
             }
-            auto types = value_types_impl(*target, visited);
+            auto types = value_types_impl(*target, visited, depth);
             visited.erase(target);
             return types;
         }
         case common_chat_schema::KIND_ANY_OF: {
             common_chat_schema::type_set types;
             for (const auto & child : static_cast<const common_chat_schema_any_of &>(s).children) {
-                types |= value_types_impl(*child, visited);
+                types |= value_types_impl(*child, visited, depth);
             }
             return types;
         }
         case common_chat_schema::KIND_ALL_OF: {
             auto types = common_chat_schema::type_set::all();
             for (const auto & child : static_cast<const common_chat_schema_all_of &>(s).children) {
-                types &= value_types_impl(*child, visited);
+                types &= value_types_impl(*child, visited, depth);
             }
             return types;
         }
@@ -437,10 +485,12 @@ static common_chat_schema::type_set value_types_impl(const common_chat_schema & 
 
 common_chat_schema::type_set common_chat_schema::value_types() const {
     std::unordered_set<const common_chat_schema *> visited;
-    return value_types_impl(*this, visited);
+    int depth = 0;
+    return value_types_impl(*this, visited, depth);
 }
 
-static bool may_be_string_impl(const common_chat_schema & s, std::unordered_set<const common_chat_schema *> & visited) {
+static bool may_be_string_impl(const common_chat_schema & s, std::unordered_set<const common_chat_schema *> & visited, int & depth) {
+    depth_guard guard(depth);
     switch (s.kind()) {
         case common_chat_schema::KIND_STRING:
             return true;
@@ -459,13 +509,13 @@ static bool may_be_string_impl(const common_chat_schema & s, std::unordered_set<
             if (!target || !visited.insert(target).second) {
                 return false;
             }
-            bool result = may_be_string_impl(*target, visited);
+            bool result = may_be_string_impl(*target, visited, depth);
             visited.erase(target);
             return result;
         }
         case common_chat_schema::KIND_ANY_OF:
             for (const auto & child : static_cast<const common_chat_schema_any_of &>(s).children) {
-                if (may_be_string_impl(*child, visited)) {
+                if (may_be_string_impl(*child, visited, depth)) {
                     return true;
                 }
             }
@@ -477,7 +527,7 @@ static bool may_be_string_impl(const common_chat_schema & s, std::unordered_set<
                 if (child->kind() == common_chat_schema::KIND_ANY) {
                     continue;
                 }
-                if (!may_be_string_impl(*child, visited)) {
+                if (!may_be_string_impl(*child, visited, depth)) {
                     return false;
                 }
                 any_string = true;
@@ -491,7 +541,8 @@ static bool may_be_string_impl(const common_chat_schema & s, std::unordered_set<
 
 bool common_chat_schema::may_be_string() const {
     std::unordered_set<const common_chat_schema *> visited;
-    return may_be_string_impl(*this, visited);
+    int depth = 0;
+    return may_be_string_impl(*this, visited, depth);
 }
 
 const char * common_chat_schema::kind_name(node_kind kind) {

@@ -12,18 +12,28 @@
 // llama_memory_recurrent
 //
 
+// pin-kvu-rsrows: the state rows a recurrent memory of mem_size cells for n_seq_max sequences allocates: the resident
+// sequence cap (llama_kv_seq_resident_cap(), set from llama_context_params.n_seq_resident) when it is smaller, else mem_size.
+// LLAMA_KVU_RSROWS=0 (or LLAMA_KVU_RESIDENT=0) keeps mem_size
+uint32_t llama_kvu_rs_rows(uint32_t mem_size, uint32_t n_seq_max);
+
+// the compute reserve's sequences: a ubatch never holds more sequences than a recurrent memory has rows
+uint32_t llama_kvu_rs_reserve_seqs(const llama_memory_i * mem, uint32_t n_seq_max);
+
 // TODO: extract the cache state used for graph computation into llama_memory_recurrent_context_i
 //       see the implementation of llama_kv_cache_context_i for an example how to do it
 class llama_memory_recurrent : public llama_memory_i {
 public:
     llama_memory_recurrent(
             const llama_model & model,
+                         bool   no_alloc,
                     ggml_type   type_r,
                     ggml_type   type_s,
                          bool   offload,
                      uint32_t   mem_size,
                      uint32_t   n_seq_max,
                      uint32_t   n_rs_seq,
+                         bool   rs_replay,
         const layer_filter_cb & filter);
 
     ~llama_memory_recurrent() = default;
@@ -59,7 +69,19 @@ public:
     // find a contiguous slot of memory cells and emplace the ubatch there
     bool find_slot(const llama_ubatch & ubatch);
 
+    // pin-kvu-rsrows (llama-memory-recurrent-rsrows.cpp): true when the state rows are fewer than the sequences
+    bool rsrows_limited() const;
+
+    // enough free rows for the sequences of the ubatch that do not own one yet (always true when the rows are not limited)
+    bool rsrows_room(const llama_ubatch & ubatch) const;
+
+    // rows no sequence holds
+    uint32_t rsrows_free() const;
+
     bool get_can_shift() const override;
+
+    // [TAG_PREEMPT] one state per sequence
+    bool shares_cells() const override { return false; }
 
     // state write/load
 
@@ -76,7 +98,23 @@ public:
     // per-seq rollback index
     std::vector<uint32_t> rs_idx;
 
+    // deferred commit: keep one state plane plus the inputs of the last ubatch, replay the accepted part in the next ubatch
+    bool rs_replay = false;
+
     void set_rs_idx(llama_seq_id seq_id, uint32_t idx);
+
+    // [TAG_RECURRENT_ROLLBACK_MOVES]
+    // set by prepare(): a ubatch would move the cell of a sequence that an earlier ubatch of the same batch decoded. Only the final
+    // state of a cell is copied, so its rollback snapshots would be lost and seq_rm would refuse to roll the batch back. The callers
+    // then split the batch again with one sequence set per ubatch, which moves no other cell. The snapshots of a sequence that is not
+    // in the batch are given up as before: its rollback is due before the next batch, and keeping them would split the batches of
+    // the active sequences on both sides of an idle one for ever
+    bool snapshots_lost = false;
+
+    uint32_t n_split_again = 0; // batches split a second time
+
+    // call after prepare() of the first split: true if the batch must be split again
+    bool split_again();
 
     // computed before each graph build
     uint32_t n = 0;
@@ -90,6 +128,17 @@ public:
         int32_t   src  = -1; // used to know where states should be copied from
         int32_t   src0 = -1; // like src, but only used when setting the inputs (allowing to copy once)
         int32_t   tail = -1;
+
+        // largest rollback whose snapshot the last ubatch guarantees: a ubatch of n <= n_rs_seq + 1 tokens
+        // writes snapshots 0..n-1, a longer one only guarantees the final state (ggml_ssm_scan)
+        uint32_t rs_max = 0;
+
+        // decoded by the batch that prepare() looks at
+        bool in_batch = false;
+
+        // rs_replay: valid tokens in the pending rows, and the pending tokens the current ubatch replays
+        uint32_t rs_pend = 0;
+        uint32_t rs_rep  = 0;
 
         std::set<llama_seq_id> seq_id;
 
@@ -113,6 +162,10 @@ public:
     std::vector<ggml_tensor *> s_l;
     // a second conv history that must stay replicated across devices, so it cannot share the r row
     std::vector<ggml_tensor *> p_l;
+    // rs_replay pending gdn inputs: k, v, and the gates then the betas
+    std::vector<ggml_tensor *> spk_l;
+    std::vector<ggml_tensor *> spv_l;
+    std::vector<ggml_tensor *> spgb_l;
 
 private:
     //const llama_model & model;
@@ -120,8 +173,8 @@ private:
 
     const uint32_t n_seq_max = 1;
 
-    // ggml contexts for the KV cache along with the allocated backend buffers:
-    std::vector<std::pair<ggml_context_ptr, ggml_backend_buffer_ptr>> ctxs_bufs;
+    // ggml contexts for the RS cache along with the allocated backend buffers:
+    llama_memory_bufs ctxs_bufs;
 
     // true if no layers - can happen if the layer filter removes all layers
     bool is_empty() const;
@@ -175,12 +228,20 @@ public:
     uint32_t get_head() const;
     int32_t  get_rs_z() const;
     uint32_t get_size() const;
+    bool     get_rs_in_place() const; // every state of the ubatch is read from its own cell
 
     ggml_tensor * get_r_l(int32_t il) const;
     ggml_tensor * get_s_l(int32_t il) const;
     ggml_tensor * get_p_l(int32_t il) const;
+    ggml_tensor * get_spk_l (int32_t il) const;
+    ggml_tensor * get_spv_l (int32_t il) const;
+    ggml_tensor * get_spgb_l(int32_t il) const;
 
     int32_t s_copy(int i) const;
+
+    bool     get_rs_replay() const;
+    bool     get_rs_snapshots() const; // rollback keeps per-seq snapshots: the states are never in place
+    uint32_t get_rs_rep(int i) const; // pending tokens replayed by ubatch seq i
 
 private:
     const llama_memory_status status;

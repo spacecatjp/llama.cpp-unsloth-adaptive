@@ -16,6 +16,9 @@
 using json = common_json;
 
 static std::string build_repetition(const std::string & item_rule, int min_items, int max_items, const std::string & separator_rule = "") {
+    if (min_items > max_items) {
+        max_items = min_items;
+    }
     auto has_max = max_items != std::numeric_limits<int>::max();
 
     if (max_items == 0) {
@@ -42,7 +45,8 @@ static std::string build_repetition(const std::string & item_rule, int min_items
     return result;
 }
 
-static void build_min_max_int(int64_t min_value, int64_t max_value, std::stringstream & out, int decimals_left = 16, bool top_level = true) {
+// min_len: digit count of min_value with its leading zeros, used below the top level
+static void build_min_max_int(int64_t min_value, int64_t max_value, std::stringstream & out, int decimals_left = 16, bool top_level = true, size_t min_len = 1) {
     auto has_min = min_value != std::numeric_limits<int64_t>::min();
     auto has_max = max_value != std::numeric_limits<int64_t>::max();
 
@@ -56,6 +60,7 @@ static void build_min_max_int(int64_t min_value, int64_t max_value, std::strings
         out << "]";
     };
     auto more_digits = [&](int min_digits, int max_digits) {
+        max_digits = std::max(max_digits, min_digits);
         out << "[0-9]";
         if (min_digits == max_digits && min_digits == 1) {
             return;
@@ -168,9 +173,9 @@ static void build_min_max_int(int64_t min_value, int64_t max_value, std::strings
                 out << "[0] | [1-9] ";
                 more_digits(0, less_decimals);
             } else {
-                more_digits(1, decimals_left);
+                more_digits(min_len, decimals_left);
             }
-        } else if (min_value <= 9) {
+        } else if (min_value <= 9 && min_len == 1) {
             char c = '0' + min_value;
             auto range_start = top_level ? '1' : '0';
             if (c > range_start) {
@@ -184,18 +189,22 @@ static void build_min_max_int(int64_t min_value, int64_t max_value, std::strings
             more_digits(0, less_decimals);
         } else {
             auto min_s = std::to_string(min_value);
+            if (min_s.length() < min_len) {
+                min_s.insert(0, min_len - min_s.length(), '0');
+            }
             auto len = min_s.length();
             auto c = min_s[0];
+            auto range_start = top_level ? '1' : '0';
 
-            if (c > '1') {
-                digit_range(top_level ? '1' : '0', c - 1);
+            if (c > range_start) {
+                digit_range(range_start, c - 1);
                 out << " ";
                 more_digits(len, less_decimals);
                 out << " | ";
             }
             digit_range(c, c);
             out << " (";
-            build_min_max_int(std::stoll(min_s.substr(1)), std::numeric_limits<int64_t>::max(), out, less_decimals, /* top_level= */ false);
+            build_min_max_int(std::stoll(min_s.substr(1)), std::numeric_limits<int64_t>::max(), out, less_decimals, /* top_level= */ false, len - 1);
             out << ")";
             if (c < '9') {
                 out << " | ";
@@ -217,7 +226,7 @@ static void build_min_max_int(int64_t min_value, int64_t max_value, std::strings
             build_min_max_int(0, max_value, out, decimals_left, /* top_level= */ true);
         } else {
             out << "\"-\" (";
-            build_min_max_int(-max_value, std::numeric_limits<int64_t>::max(), out, decimals_left, /* top_level= */ false);
+            build_min_max_int(-max_value, std::numeric_limits<int64_t>::max(), out, decimals_left, /* top_level= */ true);
             out << ")";
         }
         return;
@@ -272,14 +281,11 @@ static bool is_reserved_name(const std::string & name) {
     return RESERVED_NAMES.find(name) != RESERVED_NAMES.end();
 }
 
-static std::regex INVALID_RULE_CHARS_RE("[^a-zA-Z0-9-]+");
 static std::regex GRAMMAR_LITERAL_ESCAPE_RE("[\r\n\"\\\\]");
 static std::regex GRAMMAR_RANGE_LITERAL_ESCAPE_RE("[\r\n\"\\]\\-\\\\]");
 static std::unordered_map<char, std::string> GRAMMAR_LITERAL_ESCAPES = {
     {'\r', "\\r"}, {'\n', "\\n"}, {'"', "\\\""}, {'-', "\\-"}, {']', "\\]"}, {'\\', "\\\\"}
 };
-
-static const int MAX_PATTERN_DEPTH = 100;
 
 static std::unordered_set<char> NON_LITERAL_SET = {'|', '.', '(', ')', '[', ']', '{', '}', '*', '+', '?', '^', '$'};
 static std::unordered_set<char> ESCAPED_IN_REGEXPS_BUT_NOT_IN_LITERALS = {'^', '$', '.', '[', ']', '(', ')', '|', '{', '}', '*', '+', '?'};
@@ -311,6 +317,22 @@ static std::string format_literal(const std::string & literal) {
 }
 
 std::string gbnf_format_literal(const std::string & literal) { return format_literal(literal); }
+
+// same as std::regex_replace with [^a-zA-Z0-9-]+ -> "-", no std::regex: libstdc++ recurses per char
+std::string gbnf_format_rule_name(const std::string & name) {
+    std::string out;
+    bool in_invalid = false;
+    for (char c : name) {
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-') {
+            out += c;
+            in_invalid = false;
+        } else if (!in_invalid) {
+            out += '-';
+            in_invalid = true;
+        }
+    }
+    return out;
+}
 
 static size_t gbnf_escape_length(const std::string & pattern, size_t pos) {
     if (pos + 1 >= pattern.length() || pattern[pos] != '\\') {
@@ -347,6 +369,17 @@ private:
     std::unordered_set<std::string> _refs_being_resolved;
     std::vector<std::string> _errors;
     std::vector<std::string> _warnings;
+    int _depth = 0;
+
+    struct depth_guard {
+        int & depth;
+        depth_guard(int & depth) : depth(depth) {
+            if (++depth > COMMON_RECURSIVE_LIMIT) {
+                throw std::invalid_argument("JSON schema is nested more than " + std::to_string(COMMON_RECURSIVE_LIMIT) + " levels deep");
+            }
+        }
+        ~depth_guard() { depth--; }
+    };
 
     template <typename T>
     static const T & as(const common_chat_schema & node) {
@@ -354,7 +387,7 @@ private:
     }
 
     std::string _add_rule(const std::string & name, const std::string & rule) {
-        std::string esc_name = regex_replace(name, INVALID_RULE_CHARS_RE, "-");
+        std::string esc_name = gbnf_format_rule_name(name);
         if (_rules.find(esc_name) == _rules.end() || _rules[esc_name] == rule) {
             _rules[esc_name] = rule;
             return esc_name;
@@ -482,7 +515,7 @@ private:
                         }
                     }
                     paren_depth++;
-                    if (paren_depth > MAX_PATTERN_DEPTH) {
+                    if (paren_depth > COMMON_RECURSIVE_LIMIT) {
                         throw unsupported_pattern("pattern nesting too deep");
                     }
                     seq.emplace_back("(" + to_rule(transform()) + ")", false);
@@ -581,10 +614,14 @@ private:
                     seq.back().second = false;
                 } else {
                     std::string literal;
+                    size_t last_start = i;
+                    size_t last_literal_len = 0;
                     auto is_non_literal = [&](char c) {
                         return NON_LITERAL_SET.find(c) != NON_LITERAL_SET.end();
                     };
                     while (i < length) {
+                        size_t start = i;
+                        size_t literal_len = literal.length();
                         if (sub_pattern[i] == '\\') {
                             if (i == length - 1) {
                                 throw invalid_pattern("trailing backslash");
@@ -605,13 +642,23 @@ private:
                         } else if (sub_pattern[i] == '"') {
                             literal += "\\\"";
                             i++;
-                        } else if (!is_non_literal(sub_pattern[i]) &&
-                                (i == length - 1 || literal.empty() || sub_pattern[i + 1] == '.' || !is_non_literal(sub_pattern[i + 1]))) {
-                            literal += sub_pattern[i];
-                            i++;
+                        } else if (!is_non_literal(sub_pattern[i])) {
+                            // keep UTF-8 continuation bytes with their lead byte
+                            do {
+                                literal += sub_pattern[i];
+                                i++;
+                            } while (i < length && (sub_pattern[i] & 0xC0) == 0x80);
                         } else {
                             break;
                         }
+                        last_start = start;
+                        last_literal_len = literal_len;
+                    }
+                    // a quantifier applies only to the last char, so leave that char for the next literal
+                    char next = i < length ? sub_pattern[i] : '\0';
+                    if (last_literal_len > 0 && (next == '*' || next == '+' || next == '?' || next == '{')) {
+                        i = last_start;
+                        literal.resize(last_literal_len);
                     }
                     if (literal.empty()) { // nothing was consumed, ex. a stray ']' or '}'
                         throw unsupported_pattern(std::string("unsupported character: ") + c);
@@ -644,12 +691,16 @@ private:
         std::string char_rule = _add_primitive("char", PRIMITIVE_RULES.at("char"));
         std::ostringstream out;
         out << "[\"] ( ";
-        std::function<void(size_t)> visit = [&](size_t idx) {
+        // one level per char of the longest name
+        std::function<void(size_t, int)> visit = [&](size_t idx, int depth) {
+            if (depth >= COMMON_RECURSIVE_LIMIT) {
+                throw std::invalid_argument("JSON schema property name is longer than " + std::to_string(COMMON_RECURSIVE_LIMIT) + " chars");
+            }
             const auto & node = trie.nodes[idx];
             std::string rejects;
             auto first = true;
-            for (const auto & [cpt, child] : node.children) {
-                std::string c = common_unicode_cpt_to_utf8(cpt);
+            for (const auto & [sym, child] : node.children) {
+                std::string c = common_unicode_cpt_to_utf8(sym.value);
                 rejects += c;
                 if (first) {
                     first = false;
@@ -659,7 +710,7 @@ private:
                 out << "[" << c << "]";
                 if (!trie.nodes[child].children.empty()) {
                     out << " (";
-                    visit(child);
+                    visit(child, depth + 1);
                     out << ")";
                 } else {
                     out << " " << char_rule << "+";
@@ -669,7 +720,7 @@ private:
                 out << " | [^\"" << rejects << "] " << char_rule << "*";
             }
         };
-        visit(0);
+        visit(0, 0);
 
         out << " )";
         if (trie.nodes[0].pattern < 0) {
@@ -682,8 +733,7 @@ private:
     std::string _resolve_ref(const common_chat_schema_ref & schema) {
         auto it = schema.ref.find('#');
         std::string ref_fragment = it != std::string::npos ? schema.ref.substr(it + 1) : schema.ref;
-        static const std::regex nonalphanumeric_regex(R"([^a-zA-Z0-9-]+)");
-        std::string ref_name = "ref" + std::regex_replace(ref_fragment, nonalphanumeric_regex, "-");
+        std::string ref_name = "ref" + gbnf_format_rule_name(ref_fragment);
         if (_rules.find(ref_name) == _rules.end() && _refs_being_resolved.find(schema.ref) == _refs_being_resolved.end()) {
             if (!schema.target) {
                 _errors.push_back("Unresolved $ref " + schema.ref);
@@ -833,10 +883,14 @@ public:
         std::unordered_set<std::string> required;
         std::vector<std::pair<std::string, const common_chat_schema *>> properties;
         std::map<std::string, size_t> enum_values;
-        std::function<void(const common_chat_schema &, bool)> add_component = [&](const common_chat_schema & comp, bool is_required) {
+        std::vector<const common_chat_schema *> leaves;
+        std::function<void(const common_chat_schema &, bool, int)> add_component = [&](const common_chat_schema & comp, bool is_required, int depth) {
+            if (depth >= COMMON_RECURSIVE_LIMIT) {
+                throw std::invalid_argument("JSON schema is nested more than " + std::to_string(COMMON_RECURSIVE_LIMIT) + " levels deep");
+            }
             if (comp.kind() == common_chat_schema::KIND_REF) {
                 if (const auto * target = as<common_chat_schema_ref>(comp).target) {
-                    add_component(*target, is_required);
+                    add_component(*target, is_required, depth + 1);
                 }
             } else if (comp.kind() == common_chat_schema::KIND_OBJECT) {
                 for (const auto & prop : as<common_chat_schema_object>(comp).properties) {
@@ -849,15 +903,19 @@ public:
                 for (const auto & v : as<common_chat_schema_enum>(comp).values) {
                     enum_values[_generate_constant_rule(v)] += 1;
                 }
+            } else if (is_required && comp.kind() != common_chat_schema::KIND_ANY) {
+                // Direct non-structural children are used for merging. anyOf alternatives are not merged.
+                // Empty schemas are skipped.
+                leaves.push_back(&comp);
             }
         };
         for (const auto & child : schema.children) {
             if (child->kind() == common_chat_schema::KIND_ANY_OF) {
                 for (const auto & alt : as<common_chat_schema_any_of>(*child).children) {
-                    add_component(*alt, false);
+                    add_component(*alt, false, 0);
                 }
             } else {
-                add_component(*child, true);
+                add_component(*child, true, 0);
             }
         }
         if (!enum_values.empty()) {
@@ -871,10 +929,44 @@ public:
                 return _add_rule(rule_name, "(" + string_join(enum_intersection, " | ") + ")");
             }
         }
+
+        if (properties.empty() && !leaves.empty()) {
+            if (leaves.size() == 1) {
+                return visit(*leaves[0], name);
+            }
+            bool all_numeric = true;
+            bool any_integer = false;
+            int64_t lo = std::numeric_limits<int64_t>::min();
+            int64_t hi = std::numeric_limits<int64_t>::max();
+            for (const auto * leaf : leaves) {
+                if (leaf->kind() == common_chat_schema::KIND_INTEGER) {
+                    const auto & i = as<common_chat_schema_integer>(*leaf);
+                    any_integer = true;
+                    lo = std::max(lo, i.minimum);
+                    hi = std::min(hi, i.maximum);
+                } else if (leaf->kind() != common_chat_schema::KIND_NUMBER) {
+                    all_numeric = false;
+                }
+            }
+            if (all_numeric) {
+                if (lo > hi) {
+                    throw std::invalid_argument("allOf has an empty numeric range");
+                }
+                if (any_integer) {
+                    common_chat_schema_integer merged;
+                    merged.minimum = lo;
+                    merged.maximum = hi;
+                    return visit(merged, name);
+                }
+                return visit(*leaves[0], name);
+            }
+        }
         return _add_rule(rule_name, _build_object_rule(properties, required, name, nullptr));
     }
 
     std::string visit(const common_chat_schema & schema, const std::string & name) {
+        // the $ref targets are visited too, a $ref chain is not bounded by the builder
+        depth_guard guard(_depth);
         std::string rule_name = is_reserved_name(name) ? name + "-" : name.empty() ? "root" : name;
         std::string sub_name  = name + (name.empty() ? "" : "-");
 
@@ -911,6 +1003,9 @@ public:
             }
             case common_chat_schema::KIND_TUPLE: {
                 const auto & items = as<common_chat_schema_tuple>(schema).items;
+                if (items.empty()) {
+                    return _add_rule(rule_name, "\"[\" space \"]\"");
+                }
                 std::string rule = "\"[\" space ";
                 for (size_t i = 0; i < items.size(); i++) {
                     if (i > 0) {

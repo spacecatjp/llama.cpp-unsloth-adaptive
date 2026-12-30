@@ -48,6 +48,11 @@ static void test_any(testing & t) {
         auto doc = parse(R"({"description": "x", "format": "email", "additionalProperties": true})");
         root<common_chat_schema_any>(t, doc);
     });
+
+    t.test("boolean true is any", [](testing & t) {
+        auto doc_prop = parse(R"({"properties": {"a": true}})");
+        as<common_chat_schema_any>(t, root<common_chat_schema_object>(t, doc_prop).properties[0].schema.get(), "a");
+    });
 }
 
 static void test_primitives(testing & t) {
@@ -166,6 +171,26 @@ static void test_tuple(testing & t) {
         as<common_chat_schema_number>(t, tup.items[1].get(), "items[1]");
     });
 
+    t.test("false items", [](testing & t) {
+        auto doc = parse(R"({"type": "array", "items": false})");
+        const auto & tup = root<common_chat_schema_tuple>(t, doc);
+        t.assert_equal("size", (size_t) 0, tup.items.size());
+    });
+
+    t.test("false items after prefixItems", [](testing & t) {
+        auto doc = parse(R"({"prefixItems": [{"type": "string"}], "items": false})");
+        const auto & tup = root<common_chat_schema_tuple>(t, doc);
+        t.assert_equal("size", (size_t) 1, tup.items.size());
+        as<common_chat_schema_string>(t, tup.items[0].get(), "items[0]");
+    });
+
+    t.test("false items cut to maxItems", [](testing & t) {
+        auto doc = parse(R"({"prefixItems": [{"type": "string"}, {"type": "number"}], "items": false, "maxItems": 1})");
+        const auto & tup = root<common_chat_schema_tuple>(t, doc);
+        t.assert_equal("size", (size_t) 1, tup.items.size());
+        as<common_chat_schema_string>(t, tup.items[0].get(), "items[0]");
+    });
+
     t.test("items as an array", [](testing & t) {
         auto doc = parse(R"({"type": "array", "items": [{"type": "boolean"}]})");
         const auto & tup = root<common_chat_schema_tuple>(t, doc);
@@ -175,6 +200,13 @@ static void test_tuple(testing & t) {
 }
 
 static void test_object(testing & t) {
+    t.test("false property is left out", [](testing & t) {
+        auto doc = parse(R"({"properties": {"a": {"type": "string"}, "b": false}})");
+        const auto & o = root<common_chat_schema_object>(t, doc);
+        t.assert_equal("properties", (size_t) 1, o.properties.size());
+        t.assert_equal("name", std::string("a"), o.properties[0].name);
+    });
+
     t.test("type alone accepts any object", [](testing & t) {
         auto doc = parse(R"({"type": "object"})");
         const auto & o = root<common_chat_schema_object>(t, doc);
@@ -281,6 +313,14 @@ static void test_any_of(testing & t) {
         const auto & u = root<common_chat_schema_any_of>(t, doc);
         t.assert_equal("size", (size_t) 1, u.children.size());
         as<common_chat_schema_null>(t, u.children[0].get(), "children[0]");
+    });
+
+    t.test("properties win over oneOf and anyOf", [](testing & t) {
+        auto doc_one = parse(R"({"type": "object", "properties": {"entity_id": {"type": "string"}, "document_id": {"type": "string"}}, "additionalProperties": false, "oneOf": [{"required": ["entity_id"]}, {"required": ["document_id"]}]})");
+        t.assert_equal("oneOf properties size", (size_t) 2, root<common_chat_schema_object>(t, doc_one).properties.size());
+
+        auto doc_any = parse(R"({"properties": {"a": {"type": "string"}}, "anyOf": [{"required": ["a"]}]})");
+        t.assert_equal("anyOf properties size", (size_t) 1, root<common_chat_schema_object>(t, doc_any).properties.size());
     });
 
     t.test("type array expands with sibling keywords", [](testing & t) {
@@ -447,6 +487,16 @@ static void test_value_types(testing & t) {
 static void test_errors(testing & t) {
     t.test("not a schema", [](testing & t) {
         assert_error(t, R"([])", "#: schema must be an object");
+    });
+
+    t.test("false schema", [](testing & t) {
+        assert_error(t, R"(false)", "#: false schema is not supported");
+        assert_error(t, R"({"anyOf": [false]})", "#/anyOf: false schema is not supported");
+        assert_error(t, R"({"allOf": [{"type": "string"}, false]})", "#/allOf/1: false schema is not supported");
+        assert_error(t, R"({"properties": {"a": false}, "required": ["a"]})", "#/properties/a: false schema is not supported");
+        assert_error(t, R"({"properties": {"a": false}, "additionalProperties": true})", "#/properties/a: false schema is not supported");
+        assert_error(t, R"({"properties": {"a": false}, "additionalProperties": {"type": "string"}})", "#/properties/a: false schema is not supported");
+        assert_error(t, R"({"type": "array", "items": false, "minItems": 1})", "#: minItems is more than \"items\": false allows");
     });
 
     t.test("type", [](testing & t) {

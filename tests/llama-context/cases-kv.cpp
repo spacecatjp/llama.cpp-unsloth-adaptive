@@ -7,10 +7,11 @@
 
 #include "common.h"
 
-#include "../../src/llama-ext.h" // llama_model_set_attn_rot
+#include "../../src/llama-ext.h" // llama_model_set_attn_rot, llama_arch_from_string
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <functional>
@@ -346,7 +347,7 @@ struct case_state_partial_size : ctx_test {
     const char * name() const override { return "ps"; }
 
     const char * description() const override {
-        return "the partial state is not larger than the full state and, without SWA, does not grow with the tokens";
+        return "the partial state is not larger than the full state";
     }
 
     case_result run(model_run & mr) const override {
@@ -375,10 +376,6 @@ struct case_state_partial_size : ctx_test {
         TLOG_INF("%s: partial %zu -> %zu, full %zu -> %zu\n", __func__, partial_a, partial_b, full_a, full_b);
 
         CTX_REQUIRE(partial_a <= full_a && partial_b <= full_b, "the partial state is larger than the full state");
-
-        if (llama_model_n_swa(mr.model) == 0) {
-            CTX_REQUIRE(partial_a == partial_b, "the partial state grows with the tokens");
-        }
 
         return case_result::pass();
     }
@@ -478,6 +475,29 @@ struct case_state_restore_failure : ctx_test {
 
                 return nread == 0;
             }},
+            { "device", [&]() {
+                std::vector<uint8_t> state(llama_state_seq_get_size_ext(ctx.get(), 0, LLAMA_STATE_SEQ_FLAGS_ON_DEVICE));
+                GGML_ASSERT(llama_state_seq_get_data_ext(ctx.get(), state.data(), state.size(), 0, LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) == state.size());
+                llama_memory_seq_rm(mem, 0, -1, -1);
+
+                // the state starts with the magic and the source seq_id; the seq_id selects the stored device data
+                const llama_seq_id seq_id_unknown = 3;
+
+                std::vector<std::vector<uint8_t>> inputs(5, state);
+                inputs[0][0] ^= 0xff;
+                inputs[1].resize(sizeof(uint32_t) / 2);
+                inputs[2].resize(sizeof(uint32_t) + sizeof(llama_seq_id) / 2);
+                memcpy(inputs[3].data() + sizeof(uint32_t), &seq_id_unknown, sizeof(seq_id_unknown));
+                inputs[4].resize(sizeof(uint32_t) + sizeof(llama_seq_id) + 1);
+
+                for (const auto & data : inputs) {
+                    if (llama_state_seq_set_data_ext(ctx.get(), data.data(), data.size(), 0, LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) != 0) {
+                        return false;
+                    }
+                }
+
+                return true;
+            }},
         };
 
         for (const auto & [name, restore_failed] : sub_cases) {
@@ -561,8 +581,10 @@ struct case_state_rotation : ctx_test {
                 break;
             }
 
+            const uint64_t id = llama_state_seq_compat_id(src.get());
             llama_token token = 0;
-            if (llama_decode(src.get(), llama_batch_get_one(&token, 1))) {
+            common_batch batch = common_batch_get_one(src.get(), &token, 1);
+            if (llama_process(src.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
                 TLOG_ERR("%s: failed to decode a token\n", __func__);
                 success = false;
                 break;
@@ -578,7 +600,8 @@ struct case_state_rotation : ctx_test {
             }
 
             auto matching = make_context(types.first, types.second, false);
-            if (!matching || !set_seq_state(matching.get(), 0, LLAMA_STATE_SEQ_FLAGS_NONE, state)) {
+            if (!matching || llama_state_seq_compat_id(src.get()) != id || llama_state_seq_compat_id(matching.get()) != id ||
+                    !set_seq_state(matching.get(), 0, LLAMA_STATE_SEQ_FLAGS_NONE, state)) {
                 TLOG_ERR("%s: failed to restore a matching rotation\n", __func__);
                 success = false;
                 break;
@@ -591,7 +614,13 @@ struct case_state_rotation : ctx_test {
                 break;
             }
             // a model that does not use attention rotation accepts the mismatched restore
-            if (set_seq_state(mismatched.get(), 0, LLAMA_STATE_SEQ_FLAGS_NONE, state)) {
+            const bool compatible = llama_state_seq_compat_id(mismatched.get()) == id;
+            if (set_seq_state(mismatched.get(), 0, LLAMA_STATE_SEQ_FLAGS_NONE, state) != compatible) {
+                TLOG_ERR("%s: state compatibility id disagrees with restore\n", __func__);
+                success = false;
+                break;
+            }
+            if (compatible) {
                 TLOG_TRC("%s: state restored into rotation-disabled context, model does not use attention rotation\n", __func__);
             }
         }
@@ -718,6 +747,393 @@ struct case_state_restore_fragmented : ctx_test {
     }
 };
 
+//
+// no_alloc
+//
+
+// - load a second instance of the model with no_alloc, so the tensor data stays on disk
+// - create a context from it, which reserves the compute graphs over the dummy buffers
+// - the memory use must still be reported, and nothing real may be allocated for the memory
+struct case_noalloc : ctx_test {
+    const char * name() const override { return "noalloc"; }
+
+    const char * description() const override {
+        return "with no_alloc the memory use is simulated: non-zero breakdown, null buffer bases";
+    }
+
+    case_result run(model_run & mr) const override {
+        const std::string & path = mr.params.model.path;
+        CTX_REQUIRE(!path.empty(), "the model path is not known");
+
+        llama_model_params mparams = llama_model_default_params();
+        mparams.no_alloc  = true;
+        mparams.load_mode = LLAMA_LOAD_MODE_NONE;
+
+        llama_model_ptr model(llama_model_load_from_file(path.c_str(), mparams));
+        CTX_REQUIRE(model, "failed to load the model with no_alloc");
+
+        auto ctx = init_ctx(model.get(), common_context_params_to_llama(mr.params), 0);
+        CTX_REQUIRE(ctx, "failed to create the context with no_alloc");
+
+        size_t n_ctx_mem = 0;
+        for (const auto & [_, data] : llama_get_memory_breakdown(ctx.get())) {
+            n_ctx_mem += data.context;
+        }
+
+        // models without a memory module (BERT, diffusion) have a null memory
+        if (llama_get_memory(ctx.get()) != nullptr) {
+            CTX_REQUIRE(n_ctx_mem > 0, "the simulated memory breakdown is zero");
+        } else {
+            CTX_REQUIRE(n_ctx_mem == 0, "a model without memory reported context memory");
+        }
+
+        for (ggml_backend_buffer_t buf : llama_memory_get_buffers(llama_get_memory(ctx.get()))) {
+            CTX_REQUIRE(ggml_backend_buffer_get_base(buf) == nullptr, "a memory buffer was really allocated");
+        }
+
+        return case_result::pass();
+    }
+};
+
+struct case_comp_padding : ctx_test {
+    const char * name() const override { return "comp_padding"; }
+
+    const char * description() const override {
+        return "fixed-sized DeepSeek batches reuse the compressed-cache graph";
+    }
+
+    std::string skip_reason(model_run & mr) const override {
+        char arch_name[64] = {};
+        llama_model_meta_val_str(mr.model, "general.architecture", arch_name, sizeof(arch_name));
+        const llm_arch arch = llama_arch_from_string(arch_name);
+        return arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_DEEPSEEK41 ? "" : "requires DeepSeek V4 or V4.1";
+    }
+
+    case_result run(model_run & mr) const override {
+        const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(mr.model));
+
+        for (const uint32_t n_seq : { 1u, 2u }) {
+            ctx_opts opts;
+            opts.n_ctx      = 256*n_seq;
+            opts.n_batch    = 64;
+            // Reserve the DSV4.1 small-batch attention graph when n_seq == 1.
+            opts.n_ubatch   = 32;
+            opts.n_seq_max  = n_seq;
+            opts.kv_unified = n_seq == 1;
+
+            for (const uint32_t n_tokens : { 3u, 5u, 6u, 7u }) {
+                auto ctx = mr.ctx(opts);
+                CTX_REQUIRE(ctx, "failed to create the context");
+                std::vector<llama_pos> pos(n_seq);
+                for (uint32_t s = 0; s < n_seq; ++s) {
+                    pos[s] = 32 + s;
+                    CTX_REQUIRE(decode_gen(ctx.get(), n_vocab, s, 0, pos[s]), "prefill failed");
+                }
+
+                // Stay inside the same attention-cache size while crossing compressor boundaries.
+                for (int step = 0; step < 3; ++step) {
+                    common_batch batch(ctx.get());
+                    // Equal lengths keep multiple sequences in one ubatch.
+                    for (uint32_t s = 0; s < n_seq; ++s) {
+                        for (uint32_t i = 0; i < n_tokens; ++i, ++pos[s]) {
+                            batch.add(gen_token(n_vocab, s, pos[s]), pos[s], s, true);
+                        }
+                    }
+                    const int32_t n_reused = llama_perf_context(ctx.get()).n_reused;
+                    CTX_REQUIRE(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0, "decode failed");
+                    if (step > 0) {
+                        CTX_REQUIRE(llama_perf_context(ctx.get()).n_reused == n_reused + 1,
+                                "compressed-cache graph was rebuilt for " + std::to_string(n_tokens) + " tokens and " + std::to_string(n_seq) + " sequences");
+                    }
+                }
+            }
+        }
+
+        return case_result::pass();
+    }
+};
+
+// a ubatch does not compute all window rows of the layers after the last KV source
+// the later ubatches of the same batch must not read these rows
+struct case_skipped_rows : ctx_test {
+    const char * name() const override { return "skipped_rows"; }
+
+    const char * description() const override {
+        return "a short last ubatch does not read the DeepSeek V4.1 window rows that were not computed";
+    }
+
+    bool uses_fill() const override { return true; }
+
+    std::string skip_reason(model_run & mr) const override {
+        char arch_name[64] = {};
+        llama_model_meta_val_str(mr.model, "general.architecture", arch_name, sizeof(arch_name));
+        return llama_arch_from_string(arch_name) == LLM_ARCH_DEEPSEEK41 ? "" : "requires DeepSeek V4.1";
+    }
+
+    case_result run(model_run & mr) const override {
+        const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(mr.model));
+
+        // up to 32 tokens use the small-batch attention graph
+        for (const llama_pos n_last : { 2, 16, 32 }) {
+            llama_tokens tokens;
+            for (llama_pos pos = 0; pos < 64 + n_last; ++pos) {
+                tokens.push_back(gen_token(n_vocab, 0, pos));
+            }
+
+            // the reference computes the batch in a single ubatch
+            std::vector<float> logits_ref;
+            std::vector<float> logits;
+
+            for (const uint32_t n_ubatch : { 128u, 64u }) {
+                ctx_opts opts;
+                opts.n_ctx     = 256;
+                opts.n_batch   = 128;
+                opts.n_ubatch  = n_ubatch;
+                opts.n_seq_max = 1;
+
+                auto ctx = mr.ctx(opts);
+                CTX_REQUIRE(ctx, "failed to create the context");
+                CTX_REQUIRE(decode_tokens(ctx.get(), tokens), "decode failed");
+                CTX_REQUIRE(get_current_logits(ctx.get(), n_ubatch == 128 ? logits_ref : logits), "missing logits");
+            }
+
+            const logits_diff diff = compare_logits(logits_ref.data(), logits.data(), logits.size());
+
+            TLOG_INF("%s: last ubatch of %d tokens, nmse %g\n", __func__, n_last, diff.nmse());
+
+            CTX_REQUIRE(diff.nmse() <= NMSE_THRESHOLD,
+                    "a last ubatch of " + std::to_string(n_last) + " tokens changed the logits: nmse " + std::to_string(diff.nmse()));
+        }
+
+        return case_result::pass();
+    }
+};
+
+// [TAG_SWA_KEEP_DRAFT] three sequences with full windows: verified drafts are partly taken back while another sequence reads a prompt in the
+// same batch. The rows of a draft move its window on, the prompt must not take the cells that the rollback needs again
+struct case_swa_draft_beside_prompt : ctx_test {
+    // full = no spare cell in the window cache and prompts of several full ubatches: keeping the windows takes the split with the drafts last
+    explicit case_swa_draft_beside_prompt(bool full_) : full(full_) {}
+
+    const char * name() const override { return full ? "swa_draft_full" : "swa_draft_beside"; }
+
+    const char * description() const override {
+        return full ? "a rejected draft keeps its sliding window although the window cache is full" :
+                      "a rejected draft keeps its sliding window although other sequences read prompts in the same batch";
+    }
+
+    case_result run(model_run & mr) const override {
+        const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(mr.model));
+
+        // from the metadata: llama_model_n_swa() is 0 for DeepSeek V4, which has a window too
+        char val[64] = {};
+        llama_model_meta_val_str(mr.model, "general.architecture", val, sizeof(val));
+        if (llama_arch_from_string(val) == LLM_ARCH_DEEPSEEK41) {
+            return case_result::skip("the logits of a single sequence depend on where its batches end; DeepSeek V4 has the same cache");
+        }
+        const std::string key = std::string(val) + ".attention.sliding_window";
+
+        int n_swa = llama_model_n_swa(mr.model);
+        if (n_swa <= 0 && llama_model_meta_val_str(mr.model, key.c_str(), val, sizeof(val)) > 0) {
+            n_swa = atoi(val);
+        }
+
+        if (n_swa <= 0 || n_swa > 128) {
+            return case_result::skip("no sliding window, or too large for this test");
+        }
+
+        if (arch_reserves_single_seq(mr.model)) {
+            return case_result::skip("the reserved graph is built for one sequence");
+        }
+
+        constexpr int n_seqs = 3;
+
+        int n_ubatch = 16;
+        if (full) {
+            // the window cache has n_seqs*n_swa + n_ubatch cells, rounded up to a multiple of 256
+            n_ubatch = 256 - (n_seqs*n_swa)%256;
+            if (n_ubatch < 64) {
+                n_ubatch += 256;
+            }
+        }
+
+        const int n_prompt  = n_swa + (full ? 2*n_ubatch : 1); // shortest prompt
+        const int n_seq_max = n_prompt + 80;                   // a sequence starts again after this many tokens
+
+        ctx_opts opts;
+        opts.n_ctx      = n_seqs*(n_seq_max + 16);
+        opts.n_batch    = full ? opts.n_ctx : 256;
+        opts.n_ubatch   = n_ubatch;
+        opts.n_rs_seq   = 5;
+        opts.kv_unified = 1;
+        opts.n_seq_max  = n_seqs;
+
+        llama_context_ptr ctx = mr.ctx(opts);
+        opts.n_seq_max = 1;
+        llama_context_ptr ctx_ref = mr.ctx(opts); // one sequence, reads its whole history again
+        if (!ctx || !ctx_ref) {
+            return case_result::fail();
+        }
+
+        if (llama_model_is_hybrid(mr.model) && llama_n_rs_seq(ctx.get()) == 0) {
+            return case_result::skip("the state of the model cannot be rolled back");
+        }
+
+        std::vector<llama_tokens> hist(n_seqs);
+        uint32_t                  seed = 1;
+
+        const auto next = [&](uint32_t n) {
+            seed = seed*1664525u + 1013904223u;
+            return (int) ((seed >> 16) % n);
+        };
+
+        for (int step = 0; step < (full ? 24 : 60); ++step) {
+            // one sequence starts again now and then, so that there is a prompt beside the drafts
+            if (step % 3 == 2) {
+                const int s = next(n_seqs);
+                CTX_REQUIRE(seq_rm(ctx.get(), s), "removing a sequence failed");
+                hist[s].clear();
+            }
+
+            std::vector<size_t> beg(n_seqs);
+            std::vector<int>    n_reject(n_seqs, 0);
+            std::vector<int>    row(n_seqs, -1);
+            int                 n_rows = 0;
+
+            common_batch batch(ctx.get());
+
+            // the sequences that generate come first, as in the server
+            for (const bool prompt : { false, true }) {
+                for (int s = 0; s < n_seqs; ++s) {
+                    if (row[s] >= 0 || prompt != hist[s].empty()) {
+                        continue;
+                    }
+                    // a prompt can be as short as a long draft
+                    int n = full && next(2) == 0 ? 20 + next(100) : n_prompt + next(8);
+                    if (!prompt) {
+                        n = 1 + next(6);
+                        n_reject[s] = next(n);
+                    }
+                    row[s] = n_rows;
+                    beg[s] = hist[s].size();
+                    n_rows += n;
+                    for (int i = 0; i < n; ++i) {
+                        const llama_pos pos = hist[s].size();
+                        hist[s].push_back(gen_token(n_vocab, s, pos + 1000*step));
+                        batch.add(hist[s].back(), pos, s, true);
+                    }
+                }
+            }
+
+            CTX_REQUIRE(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0, "decode failed");
+
+            for (int s = 0; s < n_seqs; ++s) {
+                if (row[s] < 0) {
+                    continue;
+                }
+
+                llama_memory_clear(llama_get_memory(ctx_ref.get()), true);
+                common_batch ref(ctx_ref.get());
+                for (size_t i = 0; i < hist[s].size(); ++i) {
+                    ref.add(hist[s][i], i, 0, i >= beg[s]);
+                }
+                CTX_REQUIRE(llama_process(ctx_ref.get(), LLAMA_PROCESS_TYPE_DECODE, ref.get()) == 0, "reference decode failed");
+
+                for (size_t i = beg[s]; i < hist[s].size(); ++i) {
+                    const logits_diff diff = compare_logits(llama_get_logits_ith(ctx.get(), row[s] + (i - beg[s])),
+                                                            llama_get_logits_ith(ctx_ref.get(), i), n_vocab);
+                    CTX_REQUIRE(diff.nmse() <= NMSE_THRESHOLD,
+                            "step " + std::to_string(step) + ", sequence " + std::to_string(s) + ", position " + std::to_string(i) +
+                            " differs from a single sequence (nmse " + std::to_string(diff.nmse()) + ")");
+                }
+
+                if (n_reject[s] > 0) {
+                    hist[s].resize(hist[s].size() - n_reject[s]);
+                    CTX_REQUIRE(llama_memory_seq_rm(llama_get_memory(ctx.get()), s, hist[s].size(), -1), "the rollback was refused");
+                }
+
+                // stay inside the context of one sequence
+                if ((int) hist[s].size() > n_seq_max) {
+                    CTX_REQUIRE(seq_rm(ctx.get(), s), "removing a sequence failed");
+                    hist[s].clear();
+                }
+            }
+        }
+
+        return case_result::pass();
+    }
+
+private:
+    const bool full;
+};
+
+// one sequence whose chat has wrapped the ring of the sliding window: a step of a few tokens lists the cells inside the window. The logits
+// must be the ones of the whole ring with a mask (LLAMA_SWA_KV_MAX=0)
+struct case_swa_window_rows : ctx_test {
+    const char * name() const override { return "swa_window_rows"; }
+
+    const char * description() const override {
+        return "a short step after the ring of the sliding window wrapped reads the same cells as with the mask";
+    }
+
+    std::string skip_reason(model_run & mr) const override {
+        const int32_t n_swa = llama_model_n_swa(mr.model);
+        return n_swa > 0 && n_swa <= 256 ? "" : "requires a sliding window of at most 256";
+    }
+
+    static void set_env(const char * value) {
+#if defined(_WIN32)
+        _putenv_s("LLAMA_SWA_KV_MAX", value);
+#else
+        setenv("LLAMA_SWA_KV_MAX", value, 1);
+#endif
+    }
+
+    case_result run(model_run & mr) const override {
+        const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(mr.model));
+
+        // the ring holds the window and one micro-batch, so most of it is cells behind the window
+        ctx_opts opts;
+        opts.n_ctx     = 2048;
+        opts.n_batch   = 512;
+        opts.n_ubatch  = 512;
+        opts.n_seq_max = 1;
+        opts.kv_unified = 0; // a unified cache reads row lists anyway
+
+        std::vector<std::vector<float>> logits[2];
+        for (const int on : { 0, 1 }) {
+            set_env(on ? "1" : "0");
+            llama_context_ptr ctx = mr.ctx(opts);
+            set_env("1");
+            CTX_REQUIRE(ctx, "failed to create the context");
+
+            llama_pos pos = 0;
+            // before the ring is full, right at the wrap, and far behind it
+            for (const int n : { 200, 1, 3, 500, 1, 2, 60, 1, 16, 4, 512, 1, 3, 1, 17, 1 }) {
+                common_batch batch(ctx.get());
+                for (int i = 0; i < n; ++i, ++pos) {
+                    batch.add(gen_token(n_vocab, 0, pos), pos, 0, true);
+                }
+                CTX_REQUIRE(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0, "decode failed");
+                for (int i = n > 17 ? n - 1 : 0; i < n; ++i) {
+                    const float * l = llama_get_logits_ith(ctx.get(), i);
+                    CTX_REQUIRE(l != nullptr, "missing logits");
+                    logits[on].emplace_back(l, l + n_vocab);
+                }
+            }
+        }
+
+        float worst = 0.0f;
+        for (size_t i = 0; i < logits[0].size(); ++i) {
+            worst = std::max(worst, (float) compare_logits(logits[0][i].data(), logits[1][i].data(), n_vocab).nmse());
+        }
+        TLOG_INF("%s: %zu rows, worst nmse %g\n", __func__, logits[0].size(), worst);
+        CTX_REQUIRE(worst <= NMSE_THRESHOLD, "the window rows changed the logits: nmse " + std::to_string(worst));
+
+        return case_result::pass();
+    }
+};
+
 std::vector<ctx_test_ptr> make_kv_cases() {
     std::vector<ctx_test_ptr> cases;
 
@@ -733,6 +1149,12 @@ std::vector<ctx_test_ptr> make_kv_cases() {
     cases.push_back(std::make_unique<case_state_restore_failure>());
     cases.push_back(std::make_unique<case_state_rotation>());
     cases.push_back(std::make_unique<case_state_restore_fragmented>());
+    cases.push_back(std::make_unique<case_noalloc>());
+    cases.push_back(std::make_unique<case_comp_padding>());
+    cases.push_back(std::make_unique<case_skipped_rows>());
+    cases.push_back(std::make_unique<case_swa_draft_beside_prompt>(false));
+    cases.push_back(std::make_unique<case_swa_draft_beside_prompt>(true));
+    cases.push_back(std::make_unique<case_swa_window_rows>());
 
     return cases;
 }

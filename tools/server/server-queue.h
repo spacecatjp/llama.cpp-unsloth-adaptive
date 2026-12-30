@@ -2,6 +2,7 @@
 
 #include "server-task.h"
 
+#include <algorithm>
 #include <condition_variable>
 #include <deque>
 #include <exception>
@@ -15,10 +16,11 @@
 struct server_queue {
 private:
     int id = 0;
-    bool running  = false;
+    bool running  = true; // set to false by terminate(), also before start_loop()
     bool sleeping = false;
     bool req_stop_sleeping = false;
     int64_t time_last_task = 0;
+    int n_inflight = 0; // requests that keep the server awake, see wait_until_no_sleep()
 
     // queues
     std::deque<server_task> queue_tasks;
@@ -38,11 +40,23 @@ private:
         bool stop     = false;
         bool busy     = false; // set by yield_to_queue(), cleared by the worker once it is done processing tasks
         bool yielding = false; // work() is still running on the start_loop() thread
+        // lazy wake: the worker is only woken when a task is queued while yielding, instead of on every yield
+        // (env LLAMA_SERVER_LAZY_YIELD=0 restores the eager wake)
+        bool    lazy    = true;
+        int64_t n_yield = 0; // yields started
+        int64_t n_wake  = 0; // yields that woke the worker
     };
     worker_t worker;
 
+    // caller must hold mutex_tasks: wake the worker if a yield is active, the worker is not running yet and it can serve `task`
+    void worker_wake_if_yielding(const server_task & task);
+    bool yield_accepts(const server_task & task) const {
+        return !callback_yield_accepts || callback_yield_accepts(task);
+    }
+
     // callback functions
     std::function<bool(server_task &&, bool)> callback_new_task;
+    std::function<bool(const server_task &)>  callback_yield_accepts; // tasks the worker can serve while yielding (unset: all)
     std::function<void(void)>                 callback_update_slots;
     std::vector<std::function<void(bool)>>    callback_sleeping_state;
 
@@ -61,13 +75,19 @@ public:
     // Get the next id for creating a new task
     int get_new_id();
 
-    // Call when the state of one slot is changed, it will move one task from deferred to main queue
-    // prioritize tasks that use the specified slot (otherwise, pop the first deferred task)
-    void pop_deferred_task(int id_slot);
+    // Call when the state of one slot is changed, it will move all the deferred tasks to the front of the main queue
+    // the first task that asks for the specified slot goes first, the others keep their order
+    // the tasks that still cannot start are deferred again in the same order
+    // in_order: keep the order of arrival, also for a task that asked for this slot
+    void pop_deferred_tasks(int id_slot, bool in_order = false);
 
     // if sleeping, request exiting sleep state and wait until it is done
     // returns immediately if not sleeping
+    // the server then stays awake until the caller calls release_inflight()
     void wait_until_no_sleep();
+
+    // let the server sleep again once the caller no longer uses the server state
+    void release_inflight();
 
     bool is_sleeping() {
         std::unique_lock<std::mutex> lock(mutex_tasks);
@@ -104,6 +124,19 @@ public:
     void yield_to_queue(std::function<void()> && work);
 
     // for metrics
+    // a task waits to be processed
+    // also true when the server stops: whoever asks is doing work for later
+    bool has_queued() {
+        std::unique_lock<std::mutex> lock(mutex_tasks);
+        return !queue_tasks.empty() || !running;
+    }
+
+    // whether a deferred task meets the condition
+    bool any_deferred(const std::function<bool(const server_task &)> & cond) {
+        std::unique_lock<std::mutex> lock(mutex_tasks);
+        return std::any_of(queue_tasks_deferred.begin(), queue_tasks_deferred.end(), cond);
+    }
+
     size_t queue_tasks_deferred_size() {
         std::unique_lock<std::mutex> lock(mutex_tasks);
         return queue_tasks_deferred.size();
@@ -120,6 +153,12 @@ public:
     // note: while yielding, the callback runs on worker thread, not main thread
     void on_new_task(std::function<bool(server_task &&, bool)> callback) {
         callback_new_task = std::move(callback);
+    }
+
+    // Register the filter of the tasks callback_new_task accepts while yielding; with the lazy wake, the worker is only
+    // woken for those (e.g. the NEXT_RESPONSE task the server queues for itself every iteration does not wake it)
+    void on_yield_accepts(std::function<bool(const server_task &)> callback) {
+        callback_yield_accepts = std::move(callback);
     }
 
     // Register the function to be called when all slots data is ready to be processed
@@ -177,6 +216,7 @@ public:
     void remove_waiting_task_ids(const std::unordered_set<int> & id_tasks);
 
     // This function blocks the thread until there is a response for one of the id_tasks
+    // after terminate(), return the pending results first, then an ERROR_TYPE_UNAVAILABLE error
     server_task_result_ptr recv(const std::unordered_set<int> & id_tasks);
 
     // same as recv(), but have timeout in seconds
@@ -193,7 +233,7 @@ public:
     // (used by router mode)
     void broadcast(server_task_result_ptr && result);
 
-    // terminate the waiting loop
+    // wake up all readers, used when no more results will be sent
     void terminate();
 };
 

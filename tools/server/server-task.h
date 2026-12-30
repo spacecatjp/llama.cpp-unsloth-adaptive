@@ -20,6 +20,7 @@ enum server_task_type {
     SERVER_TASK_TYPE_DECISION,
     SERVER_TASK_TYPE_INFILL,
     SERVER_TASK_TYPE_TRANSCRIBE_RT,
+    SERVER_TASK_TYPE_REALTIME, // a conversation over /v1/realtime, see server-realtime.cpp
     SERVER_TASK_TYPE_CANCEL,
     SERVER_TASK_TYPE_CONTROL,
     SERVER_TASK_TYPE_NEXT_RESPONSE,
@@ -48,7 +49,10 @@ enum stop_type {
     STOP_TYPE_NONE,
     STOP_TYPE_EOS,
     STOP_TYPE_WORD,
-    STOP_TYPE_LIMIT,
+    STOP_TYPE_LIMIT_TOKEN,       // Output token budget exhausted.
+    STOP_TYPE_LIMIT_CONTEXT,     // Context is full and context shifting is disabled.
+    STOP_TYPE_LIMIT_INDENTATION, // A generated line does not meet the minimum indentation.
+    STOP_TYPE_LIMIT_TIME,        // Generation time limit reached at a newline.
 };
 
 enum server_control_action {
@@ -57,6 +61,20 @@ enum server_control_action {
     SERVER_CONTROL_ACTION_AUDIO_APPEND, // push control_audio into the slot's audio stream
     SERVER_CONTROL_ACTION_AUDIO_COMMIT, // flush the audio stream, more audio can follow
     SERVER_CONTROL_ACTION_AUDIO_END,    // flush the audio stream and end it
+    // realtime conversations (SERVER_TASK_TYPE_REALTIME), applied in order with the audio actions
+    SERVER_CONTROL_ACTION_TEXT_APPEND,     // append control_text to the conversation
+    SERVER_CONTROL_ACTION_RESPONSE_CREATE, // generate after control_text, see control_response
+    SERVER_CONTROL_ACTION_RESPONSE_CANCEL, // stop the response being generated
+    SERVER_CONTROL_ACTION_CLEAR,           // drop the conversation
+};
+
+// a response of a realtime conversation
+struct server_control_response {
+    mtmd_helper_gen_audio_out_mode out_mode  = MTMD_HELPER_GEN_AUDIO_OUT_AUTO;
+    common_params_sampling         sampling;       // of the text tokens: tool call grammar and preserved tokens
+    int32_t                        n_predict = -1; // text tokens and audio frames, -1: until the context is full
+    std::string                    lang;           // empty: model default
+    std::string                    voice;          // empty: model default
 };
 
 struct task_params {
@@ -100,6 +118,8 @@ struct task_params {
     server_control_action control_action = SERVER_CONTROL_ACTION_NONE;
     std::string           control_cmpl_id;
     std::vector<float>    control_audio; // PCM F32 samples for SERVER_CONTROL_ACTION_AUDIO_APPEND
+    std::string           control_text;  // raw text, special tokens are parsed
+    server_control_response control_response;
 
     // reported in generation_settings, parsing itself is owned by the chat session
     common_chat_format      chat_format      = COMMON_CHAT_FORMAT_CONTENT_ONLY;
@@ -129,6 +149,9 @@ struct task_result_state {
     bool thinking_block_started = false;
     bool text_block_started = false;
 
+    // transcriptions API: true if a non-space char was sent
+    bool asr_text_started = false;
+
     // for OpenAI Responses streaming API
     bool oai_resp_created = false;
     const std::string oai_resp_id;
@@ -152,6 +175,9 @@ struct server_task {
     // TODO @ngxson : remove this field and implement a mapping task_id -> idx in the response_reader
     size_t index = 0; // used when there are multiple prompts (batch request)
 
+    // [TAG_PREEMPT] this request yielded more than one task, so index tells its results apart and the preempt notices carry it
+    bool batched = false;
+
     // used by SERVER_TASK_TYPE_CANCEL
     int id_target = -1;
     int id_slot   = -1;
@@ -163,6 +189,9 @@ struct server_task {
     std::vector<server_task> child_tasks;
     // if set on a parent, the children have their own prompt and only share its first n_tokens_shared tokens
     int32_t n_tokens_shared = 0;
+
+    // [TAG_PREEMPT] the same figure on every member of the group, so the planner can count a member's own cells after the parent is gone
+    int32_t family_n_shared = 0;
 
     // used by SERVER_TASK_TYPE_INFERENCE
     task_params   params;
@@ -192,10 +221,16 @@ struct server_task {
     struct decision {
         std::vector<llama_token> labels;       // logits of these tokens, at the last prompt token
         std::vector<int32_t>     label_groups; // if set, number of labels per output, the output is their max
+        std::vector<int32_t>     label_pos;    // if set, prompt position of each output, else the last token
         std::vector<int32_t>     markers;      // embeddings[column] at these prompt positions
         int32_t                  column = 0;
         // if set, embeddings is [q | k], and the output is instead the scaled dot product of q[pointer] and k[marker]
         int32_t                  pointer = -1;
+        // if set, the prompt must be the only sequence of its batch
+        bool                     no_batching = false;
+
+        // if set, the outputs are the pooled embeddings of the sequence, one score per class
+        bool                     pooled = false;
 
         // first prompt position that is read, -1 if none
         int32_t pos_first() const {
@@ -203,20 +238,30 @@ struct server_task {
             for (const int32_t marker : markers) {
                 pos = pos < 0 ? marker : std::min(pos, marker);
             }
-            for (size_t i = 0; i < order.size(); i++) {
-                if (order[i] != 0) {
+            for (size_t i = 0; i < span.size(); i++) {
+                if (span[i] != 0) {
                     return pos < 0 ? (int32_t) i : std::min(pos, (int32_t) i);
                 }
             }
             return pos;
         }
 
-        // for a joint head: one value per prompt token, see llama_batch_ext_set_decision_order()
-        // the scores are the first n_scores rows of the embeddings
-        std::vector<int32_t> order;
-        int32_t              n_scores = 0;
+        // joint head: span id of each prompt token, see llama_batch_ext_set_pool_span()
+        std::vector<int32_t> span;
+        // llama_pool_span_type of span k at index k - 1
+        std::vector<int32_t> span_types;
+
+        // one value per prompt token, see llama_batch_ext_set_attn_scope()
+        std::vector<int32_t> attn_scope;
     };
     decision decision;
+
+    // used by SERVER_TASK_TYPE_EMBEDDING with pool_groups
+    struct pool {
+        std::vector<int32_t>              span;   // span id of each prompt token, 0 = none, see llama_batch_ext_set_pool_span()
+        std::vector<std::vector<int32_t>> groups; // span ids of each output
+    };
+    pool pool;
 
     // used by SERVER_TASK_TYPE_SET_LORA
     std::map<int, float> set_lora; // mapping adapter ID -> scale
@@ -238,7 +283,7 @@ struct server_task {
             case SERVER_TASK_TYPE_RERANK:
                 return true;
             case SERVER_TASK_TYPE_DECISION:
-                return !decision.markers.empty() || !decision.order.empty();
+                return !decision.markers.empty() || !decision.span.empty() || decision.pooled;
             default:
                 return false;
         }
@@ -317,6 +362,16 @@ struct server_task {
 
     bool is_child() const {
         return id_parent != -1;
+    }
+
+    // [TAG_PREEMPT] Whether a slot running this task may be picked to park: TTS and realtime transcription feed their own decode loop,
+    // not a token prompt a resume could replay, and n_cmpl > 1 tasks share one sequence. Every victim and rotation selector asks this.
+    bool preempt_resumable() const {
+        if (is_parent() || is_child()) {
+            return false;
+        }
+
+        return type != SERVER_TASK_TYPE_TTS && type != SERVER_TASK_TYPE_TRANSCRIBE_RT && type != SERVER_TASK_TYPE_REALTIME;
     }
 
     // embedding and rerank tasks always process their whole prompt, their state is never reused
@@ -405,6 +460,13 @@ struct server_task_result_cmpl_final : server_task_result {
     std::vector<completion_token_output> probs_output;
     std::vector<std::string>  response_fields;
 
+    // [TAG_PREEMPT] how the request was served: how often it was parked, and how many of those parks re-prefilled instead of restoring saved bytes
+    int32_t n_preempt   = 0;
+    int32_t n_recompute = 0;
+    bool    preempt_report = false; // the server can park, so the response carries the record
+
+    json preempt_to_json() const;
+
     task_params generation_params;
 
     // response formatting
@@ -458,6 +520,19 @@ struct server_task_result_cmpl_final : server_task_result {
     json to_json_anthropic_stream();
 };
 
+// [TAG_PREEMPT] Notice for a streaming task whose slot was parked or restored, sent as an SSE comment (": preempted", ": resumed") that clients ignore.
+struct server_task_result_preempt_notice : server_task_result {
+    bool    parked     = false; // true when the slot was just parked, false when restored
+    bool    recomputed = false; // this resume re-prefilled its tokens instead of restoring saved bytes
+    int32_t n_preempt  = 0;     // how many times this task has been parked so far
+    bool    batched    = false; // one of several tasks of its request, so the notice names which one by index
+
+    virtual bool is_stop() override {
+        return false;
+    }
+    virtual json to_json() override;
+};
+
 struct server_task_result_cmpl_partial : server_task_result {
     common_chat_input content;
     llama_tokens      tokens;
@@ -486,6 +561,7 @@ struct server_task_result_cmpl_partial : server_task_result {
     // Streaming state copied from task_result_state for this chunk
     bool thinking_block_started = false;
     bool text_block_started     = false;
+    bool asr_text_started       = false;
 
     // for OpenAI Responses API
     bool oai_resp_created = false;
@@ -531,6 +607,21 @@ struct server_task_result_embd : server_task_result {
     json to_json_non_oaicompat();
 
     json to_json_oaicompat();
+};
+
+// one event of a realtime conversation: text and audio of the response being generated, or its end
+struct server_task_result_realtime : server_task_result {
+    common_chat_input  content;             // the text with its token
+    std::vector<float> audio;               // PCM F32 at the sample rate of mtmd_gen_audio_get_info()
+    bool               response_done = false;
+    bool               cancelled     = false;
+    int32_t            n_decoded     = 0;
+
+    virtual bool is_stop() override {
+        return false; // the session ends when the client leaves, the task is cancelled then
+    }
+
+    virtual json to_json() override;
 };
 
 struct server_task_result_tts : server_task_result {
@@ -579,8 +670,13 @@ struct server_task_result_metrics : server_task_result {
     // these are immediate stats, not accumulated (server_metrics is cumulative)
     int n_processing_slots = 0;
     int n_tasks_deferred = 0;
+    int n_preempted_slots = 0;        // [TAG_PREEMPT] processing slots currently parked or moving to or from host memory
+    size_t preempt_ram_bytes = 0;     // [TAG_PREEMPT] host RAM held for parking, including buffers kept after a restore
 
     server_metrics metrics;
+
+    // all zeros when the disk prompt cache is disabled
+    server_prompt_cache_disk_stats cache_disk;
 
     virtual json to_json() override;
 
@@ -646,77 +742,6 @@ struct server_task_result_get_lora : server_task_result {
 
 struct server_task_result_apply_lora : server_task_result {
     virtual json to_json() override;
-};
-
-struct server_prompt {
-    server_tokens tokens;
-
-    std::list<common_prompt_checkpoint> checkpoints;
-
-    void clear() {
-        tokens.clear();
-        checkpoints.clear();
-    }
-
-    int n_tokens() const {
-        return tokens.size();
-    }
-
-    server_prompt clone() const {
-        return server_prompt {
-            tokens.clone(),
-            checkpoints,
-        };
-    }
-};
-
-struct server_prompt_data {
-    std::vector<uint8_t> main;
-    std::vector<uint8_t> drft;
-
-    size_t size() const {
-        return main.size() + drft.size();
-    }
-};
-
-struct server_prompt_cache_state {
-    server_prompt prompt;
-    server_prompt_data data;
-
-    size_t size() const {
-        size_t res = data.size();
-
-        for (const auto & ckpt : prompt.checkpoints) {
-            res += ckpt.size();
-        }
-
-        return res;
-    }
-};
-
-struct server_prompt_cache {
-    server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens) {
-        this->limit_size   = 1024ull*1024ull*(limit_size_mib < 0 ? 0 : limit_size_mib);
-        this->limit_tokens = limit_tokens;
-    }
-
-    std::list<server_prompt_cache_state> states;
-
-    // in bytes, 0 = no limit
-    size_t limit_size = 0;
-
-    // in tokens, 0 = no limit
-    size_t limit_tokens = 0;
-
-    size_t size() const;
-
-    size_t n_tokens() const;
-
-    server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft);
-
-    bool load(server_prompt & prompt, const server_tokens & tokens_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot);
-
-    void update();
 };
 
 // used exclusively by router mode
